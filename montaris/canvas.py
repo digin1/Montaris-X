@@ -70,6 +70,15 @@ class _ROIOverlayItem(QGraphicsItem):
 # Canvas
 # ------------------------------------------------------------------
 
+# Above this many pixels, adjustment sliders redraw only the part in view
+# (single view and composite), then the whole image once the slider rests.
+LARGE_IMAGE_PIXELS = 4_000_000
+
+# The background image sits below every ROI item, including the stationary
+# remainder a Move/Transform gesture puts one step below its ROI (z - 1 >= 0).
+_IMAGE_Z = -1
+
+
 class ImageCanvas(QGraphicsView):
     cursor_moved = Signal(int, int, str)
     viewport_changed = Signal()
@@ -81,6 +90,7 @@ class ImageCanvas(QGraphicsView):
         self.setScene(self._scene)
 
         self._image_item = None       # QGraphicsPixmapItem for the image
+        self._image_preview_item = None  # child of _image_item: slider preview
         self._roi_items = {}          # id(roi) -> _ROIOverlayItem (tight bbox)
         self._polygon_item = None
         self._polygon_close_marker = None
@@ -539,11 +549,24 @@ class ImageCanvas(QGraphicsView):
         """Set the display tint for the background image (None for grayscale)."""
         self._tint_color = tint_color
 
-    def refresh_image(self):
-        t0 = time.perf_counter()
+    def _cancel_deferred_adjustment(self):
+        """Stop a pending full-image adjustment redraw (it would paint the
+        old single view over whatever replaces the image)."""
+        timer = getattr(self, '_full_adj_timer', None)
+        if timer is not None:
+            timer.stop()
+
+    def _remove_image_item(self):
+        """Remove the image (and any preview drawn on top of it) from the scene."""
+        self._cancel_deferred_adjustment()
         if self._image_item:
             self._scene.removeItem(self._image_item)
             self._image_item = None
+        self._image_preview_item = None  # was a child of the removed item
+
+    def refresh_image(self):
+        t0 = time.perf_counter()
+        self._remove_image_item()
         self._display_cache = None  # invalidate cached uint8
 
         img_layer = self.layer_stack.image_layer
@@ -565,7 +588,7 @@ class ImageCanvas(QGraphicsView):
         qimg = numpy_to_qimage(data)
         pixmap = QPixmap.fromImage(qimg)
         self._image_item = QGraphicsPixmapItem(pixmap)
-        self._image_item.setZValue(0)
+        self._image_item.setZValue(_IMAGE_Z)
         self._scene.addItem(self._image_item)
         # Scene rect with modest margin for comfortable panning
         h, w = img_layer.data.shape[:2]
@@ -574,33 +597,34 @@ class ImageCanvas(QGraphicsView):
         self._report_render((time.perf_counter() - t0) * 1000, "refresh_image")
 
     def _get_display_uint8(self):
-        """Get a cached uint8 display copy of the image data.
+        """Get the uint8 display copy of the active image.
 
-        For uint8 images, returns the data directly (no copy).
-        For uint16/float images, normalizes to uint8 once and caches.
-        Cache is invalidated when refresh_image() is called (new image).
+        2D images use core.display_modes.layer_display_uint8: scaled by the
+        layer's display_range (or its own min..max; uint8 without a range is
+        returned as is), cached on the layer and keyed on the data array, so
+        the composite view, the adjustments panel and this view share one
+        copy. Changing pixels therefore means assigning a new array to
+        ``layer.data``, never writing into it. Colour (H, W, C) uint8 data
+        is returned as is; other colour data is normalized once into
+        self._display_cache, which refresh_image() clears.
         """
         img_layer = self.layer_stack.image_layer
         if img_layer is None:
             return None
         data = img_layer.data
+        if data.ndim == 2:
+            # Shared with the composite view and keyed on the data array, so
+            # a channel is equally bright in both views and a doc switch or
+            # Z change can never serve another image's pixels.
+            from montaris.core.display_modes import layer_display_uint8
+            return layer_display_uint8(img_layer)
         if data.dtype == np.uint8:
             return data
         if self._display_cache is not None:
             return self._display_cache
-        # Normalize to uint8 — expensive but done once per image load
-        img = data.astype(np.float32)
-        if data.dtype == np.uint16:
-            mn, mx = float(data.min()), float(data.max())
-            if mx > mn:
-                img = (img - mn) * (255.0 / (mx - mn))
-            else:
-                img = np.zeros_like(data, dtype=np.float32)
-        else:
-            mn, mx = img.min(), img.max()
-            if mx > mn:
-                img = (img - mn) * (255.0 / (mx - mn))
-        self._display_cache = np.clip(img, 0, 255).astype(np.uint8)
+        # Colour data: normalize to uint8 once per image load.
+        from montaris.core.display_modes import to_display_uint8
+        self._display_cache = to_display_uint8(data)
         return self._display_cache
 
     def refresh_adjustments(self):
@@ -629,15 +653,12 @@ class ImageCanvas(QGraphicsView):
         lut = adj._build_lut() if has_adj else None
 
         h, w = data.shape[:2]
-        if h * w > 4_000_000:
+        if h * w > LARGE_IMAGE_PIXELS:
             # Large image: process only visible viewport for responsive sliders
-            vr = self.mapToScene(self.viewport().rect()).boundingRect()
-            x0 = max(0, int(vr.x()))
-            y0 = max(0, int(vr.y()))
-            x1 = min(w, int(vr.x() + vr.width()) + 1)
-            y1 = min(h, int(vr.y() + vr.height()) + 1)
-            if x1 <= x0 or y1 <= y0:
+            in_view = self.visible_image_region()
+            if in_view is None:
                 return
+            x0, y0, x1, y1 = in_view
 
             region = data[y0:y1, x0:x1]
             if lut is not None:
@@ -666,6 +687,48 @@ class ImageCanvas(QGraphicsView):
             self._image_item.setPixmap(QPixmap.fromImage(qimg))
             self._image_item.setOffset(0, 0)
 
+    def visible_image_region(self):
+        """Return (x0, y0, x1, y1) of the image part in view, or None when no
+        image is loaded or none of it is in view. Same clamping as
+        refresh_adjustments()."""
+        img = self.layer_stack.image_layer
+        if img is None:
+            return None
+        h, w = img.data.shape[:2]
+        vr = self.mapToScene(self.viewport().rect()).boundingRect()
+        x0 = max(0, int(vr.x()))
+        y0 = max(0, int(vr.y()))
+        x1 = min(w, int(vr.x() + vr.width()) + 1)
+        y1 = min(h, int(vr.y() + vr.height()) + 1)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        return x0, y0, x1, y1
+
+    def view_scale(self):
+        """Screen pixels per image pixel at the current zoom."""
+        t = self.viewportTransform()
+        return max(float(np.hypot(t.m11(), t.m12())), 1e-6)
+
+    def show_image_preview(self, data, x0, y0, x1, y1):
+        """Draw ``data`` (already adjusted) over image region (x0, y0)-(x1, y1).
+
+        The preview may be smaller than the region (sampled at screen
+        resolution); it is stretched to cover it. It sits on top of the full
+        image, below the ROIs, so the full image, its bounds (Fit to Window,
+        the minimap) and the parts out of view stay as they are. The next
+        full redraw removes it.
+        """
+        if self._image_item is None or data.size == 0:
+            return
+        if self._image_preview_item is None:
+            self._image_preview_item = QGraphicsPixmapItem(self._image_item)
+            self._image_preview_item.setAcceptedMouseButtons(Qt.NoButton)
+        preview = self._image_preview_item
+        preview.setPixmap(QPixmap.fromImage(numpy_to_qimage(data)))
+        h, w = data.shape[:2]
+        preview.setPos(x0, y0)
+        preview.setTransform(QTransform.fromScale((x1 - x0) / w, (y1 - y0) / h))
+
     def _deferred_full_adjustment(self):
         """Apply adjustments to the full image (called after slider stops)."""
         if self._image_item is None:
@@ -684,18 +747,21 @@ class ImageCanvas(QGraphicsView):
         self._image_item.setPixmap(QPixmap.fromImage(qimg))
         self._image_item.setOffset(0, 0)
 
-    def refresh_image_from_array(self, data):
-        """Display an arbitrary numpy array as the background image."""
-        if self._image_item:
-            self._scene.removeItem(self._image_item)
-            self._image_item = None
+    def refresh_image_from_array(self, data, apply_adjustments=True):
+        """Display an arbitrary numpy array as the background image.
+
+        ``apply_adjustments=False`` when ``data`` already carries them (the
+        composite applies each channel's own brightness/contrast).
+        """
+        self._remove_image_item()
         # Apply brightness/contrast/exposure/gamma adjustments (display-time)
-        if self._adjustments is not None and not self._adjustments.is_identity():
+        if (apply_adjustments and self._adjustments is not None
+                and not self._adjustments.is_identity()):
             data = self._adjustments.apply(data)
         qimg = numpy_to_qimage(data)
         pixmap = QPixmap.fromImage(qimg)
         self._image_item = QGraphicsPixmapItem(pixmap)
-        self._image_item.setZValue(0)
+        self._image_item.setZValue(_IMAGE_Z)
         self._scene.addItem(self._image_item)
         h, w = data.shape[:2]
         m = min(w, h) // 4
@@ -2133,12 +2199,11 @@ def _apply_tint(array, tint_color):
             gray = np.zeros_like(array, dtype=np.uint8)
     else:
         gray = array
-    r, g, b = tint_color
-    rgb = np.empty((*gray.shape, 3), dtype=np.uint8)
-    rgb[:, :, 0] = (gray.astype(np.uint16) * r // 255).astype(np.uint8)
-    rgb[:, :, 1] = (gray.astype(np.uint16) * g // 255).astype(np.uint8)
-    rgb[:, :, 2] = (gray.astype(np.uint16) * b // 255).astype(np.uint8)
-    return rgb
+    # 256-entry colour table: one lookup instead of three full uint16 passes,
+    # giving the same v * c // 255 values.
+    table = (np.arange(256, dtype=np.uint16)[:, None]
+             * np.asarray(tint_color, dtype=np.uint16)[None, :] // 255).astype(np.uint8)
+    return table[gray]
 
 
 def _compute_edge(mask):

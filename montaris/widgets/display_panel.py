@@ -36,7 +36,10 @@ class DisplayPanel(QWidget):
 
         # Composite toggle
         self.composite_cb = QCheckBox("Composite View")
-        self.composite_cb.setToolTip("Merge all channels using their tint colors")
+        self.composite_cb.setToolTip(
+            "Merge the ticked channels, each in its tint color (False Color mode)\n"
+            "(a channel with no tint shows in red, green, blue, cyan, ... by its place in the Montage list)"
+        )
         self.composite_cb.setStyleSheet(_theme.checkbox_style())
         self.composite_cb.toggled.connect(self._on_composite_toggled)
         layout.addWidget(self.composite_cb)

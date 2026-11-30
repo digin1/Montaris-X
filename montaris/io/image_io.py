@@ -11,7 +11,8 @@ def probe_tiff(path):
     """Inspect a TIFF without loading the full array.
 
     Returns a dict with keys: is_zstack (bool), shape (tuple), dtype (str),
-    axes (str — tifffile series axes, e.g. 'ZYX'), n_slices (int), pages (int).
+    axes (str — tifffile series axes, e.g. 'ZYX'), n_slices (int),
+    n_channels (int — length of an explicit C axis, else 1), pages (int).
     Returns None for non-TIFF files.
     """
     p = Path(path)
@@ -35,6 +36,9 @@ def probe_tiff(path):
         #      is one of the RGB(A) sample counts and the image looks like
         #      a single color page (1 page, S axis with 3/4 channels) so we
         #      don't misread a plain RGB TIFF as a 3-slice volume.
+        #   An explicit ``C`` axis (ImageJ hyperstack / OME channels) is
+        #   never a Z axis: a ``CYX`` file is a multi-channel 2D image, so
+        #   it loads as one document per channel instead of a Z slider.
         n_slices = 1
         is_zstack = False
         if 'Z' in axes:
@@ -47,7 +51,7 @@ def probe_tiff(path):
                 is_zstack = True
                 n_slices = int(slices)
             elif 'Y' in axes and 'X' in axes:
-                other = [i for i, a in enumerate(axes) if a not in 'YX']
+                other = [i for i, a in enumerate(axes) if a not in 'YXC']
                 extent = int(np.prod([shape[i] for i in other])) if other else 1
                 looks_like_rgb = (
                     pages == 1
@@ -64,6 +68,7 @@ def probe_tiff(path):
             'dtype': dtype,
             'axes': axes,
             'n_slices': n_slices,
+            'n_channels': shape[axes.index('C')] if 'C' in axes else 1,
             'pages': pages,
         }
 
@@ -106,9 +111,13 @@ def load_volume_channels(path):
         raise ValueError(f"Not a 3D stack: shape={data.shape}, axes={axes!r}")
 
     # If the series has no explicit Z, promote the single non-YX axis to Z.
-    # That covers tifffile's default 'SYX'/'QYX' for plain 3D arrays.
+    # That covers tifffile's default 'SYX'/'QYX' for plain 3D arrays. With
+    # several candidates (e.g. 'TCYX'), the C axis stays a channel axis,
+    # matching probe_tiff, which never counts C as Z.
     if 'Z' not in axes:
         other = [i for i, a in enumerate(axes) if a not in 'YX']
+        if len(other) > 1:
+            other = [i for i in other if axes[i] != 'C']
         if len(other) == 1:
             axes = ''.join('Z' if i == other[0] else a for i, a in enumerate(axes))
         elif data.ndim == 3:
@@ -192,12 +201,93 @@ def load_image_stack(path):
 
     if suffix in ('.tif', '.tiff'):
         import tifffile
-        data = tifffile.imread(str(path))
+        with tifffile.TiffFile(str(path)) as tf:
+            series = tf.series[0] if tf.series else None
+            axes = (series.axes or '') if series is not None else ''
+            # TiffFile.asarray (what tifffile.imread uses) returns the raw
+            # samples; series.asarray would also apply a series transform
+            # (e.g. MD Gel intensity scaling).
+            data = tf.asarray(series=series) if series is not None else tf.asarray()
+        split = _split_channel_axis(data, axes, stem)
+        if split is not None:
+            return split
         return _split_tiff_channels(data, stem)
     else:
         from PIL import Image
         img = Image.open(str(path))
         return [(stem, _pil_to_array(img))]
+
+
+def _split_channel_axis(data, axes, stem):
+    """Split a 2D multi-channel TIFF along its explicit ``C`` axis.
+
+    Returns ``[(f"{stem}_ch{i}", 2d_array), ...]`` when ``axes`` names a C
+    axis and every other axis apart from Y and X has length 1, else None.
+    Splitting by the axis letter (not by shape) keeps a 3- or 4-channel
+    fluorescence image from being mistaken for RGB/RGBA.
+    """
+    if len(axes) != data.ndim or 'C' not in axes or 'Y' not in axes or 'X' not in axes:
+        return None
+    if data.shape[axes.index('C')] < 2:
+        return None
+    if any(data.shape[i] != 1 for i, a in enumerate(axes) if a not in 'CYX'):
+        return None
+    ordered = np.transpose(data, [axes.index('C'), axes.index('Y'), axes.index('X')]
+                           + [i for i, a in enumerate(axes) if a not in 'CYX'])
+    ordered = ordered.reshape(ordered.shape[:3])
+    return [(f"{stem}_ch{i}", np.ascontiguousarray(ordered[i]))
+            for i in range(ordered.shape[0])]
+
+
+def tiff_channel_display(path):
+    """Return each channel's ImageJ display settings from a TIFF.
+
+    Returns one ``{'color': ..., 'range': ...}`` dict per entry of the file's
+    explicit ``C`` axis, or None when the file has no C axis or isn't a TIFF.
+
+    * ``color``: ``(R, G, B)``, the top entry of the channel's ImageJ LUT
+      (green for a green LUT, white for a grey one); None without a LUT or
+      for a LUT that ends in black.
+    * ``range``: ``(low, high)`` display range from ImageJ's ``Ranges``
+      (the brightness/contrast the file was saved with); None when absent
+      or empty (high <= low).
+    """
+    p = Path(path)
+    if p.suffix.lower() not in ('.tif', '.tiff'):
+        return None
+    import tifffile
+    with tifffile.TiffFile(str(p)) as tf:
+        if not tf.series:
+            return None
+        axes = tf.series[0].axes or ''
+        if 'C' not in axes:
+            return None
+        n = tf.series[0].shape[axes.index('C')]
+        md = tf.imagej_metadata or {}
+        luts = md.get('LUTs')
+        if luts is None:
+            luts = ()
+        elif isinstance(luts, np.ndarray) and luts.ndim == 2:
+            luts = (luts,)  # tifffile unwraps a one-entry LUT list
+        ranges = md.get('Ranges')
+        if ranges is None:
+            ranges = ()
+    channels = []
+    for i in range(n):
+        color = None
+        if i < len(luts):
+            lut = np.asarray(luts[i])
+            if lut.ndim == 2 and lut.shape[0] == 3 and lut.shape[1] > 0:
+                rgb = tuple(int(v) for v in lut[:, -1])
+                if any(rgb):
+                    color = rgb
+        display_range = None
+        if 2 * i + 1 < len(ranges):
+            lo, hi = float(ranges[2 * i]), float(ranges[2 * i + 1])
+            if hi > lo:
+                display_range = (lo, hi)
+        channels.append({'color': color, 'range': display_range})
+    return channels
 
 
 def _split_tiff_channels(data, stem):

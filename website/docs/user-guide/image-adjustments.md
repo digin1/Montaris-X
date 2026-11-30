@@ -45,4 +45,5 @@ Click **Reset** to return all adjustments to their default values.
 
 - All adjustments are **non-destructive** — the original pixel data is preserved
 - Adjustments apply to the **display only** and do not affect exported ROI masks
-- Adjustments are saved with your session and restored on reload
+- Adjustments last for the working session; they are not written into saved sessions (Save Progress stores ROIs only)
+- With several channels open, the sliders, Smart Auto and Quick Boost act on the channel selected in the **Montage** list; every other channel keeps its own settings (see [Multi-Channel Images](multi-channel.md#brightness-and-contrast-per-channel))

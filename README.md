@@ -96,7 +96,7 @@ pip install numba
 
 ### Image Support
 - **Scientific formats** — TIFF (8/16/32-bit, multi-channel), PNG, JPEG, BMP
-- **Multi-channel composites** — split and view individual channels with false-color display
+- **Multi-channel composites** — ImageJ multi-channel TIFFs open merged in their saved channel colors and display ranges (like ImageJ's Composite mode), each channel with its own brightness/contrast; switch Composite View off to work on one channel at a time
 - **Image adjustments** — brightness, contrast, exposure, gamma with Smart Auto and Quick Boost
 - **Tiled rendering** — LOD-based rendering for smooth navigation on large images
 - **Flip & Rotate** — non-destructive horizontal flip and 90-degree rotation

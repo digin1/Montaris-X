@@ -1,3 +1,4 @@
+import dataclasses
 import sys
 import os
 import time
@@ -12,7 +13,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QSettings, QRectF, QTimer, QEventLoop
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QPalette, QColor, QTransform, QShortcut, QIcon
 
-from montaris.canvas import ImageCanvas
+from montaris.canvas import ImageCanvas, LARGE_IMAGE_PIXELS
 from montaris.layers import LayerStack, ImageLayer, ROILayer, ROI_COLORS, generate_unique_roi_name, MontageDocument
 from montaris.widgets.canvas_grid import CanvasGrid, GridSetupDialog
 from montaris.widgets.layer_panel import LayerPanel
@@ -25,9 +26,12 @@ from montaris.widgets.perf_monitor import PerfMonitor
 from montaris.widgets.debug_console import DebugConsole
 from montaris.core.undo import UndoStack
 from montaris.core.adjustments import ImageAdjustments
-from montaris.core.display_modes import DisplayCompositor
+from montaris.core.display_modes import DisplayCompositor, DisplayMode
 from montaris.widgets.toast import ToastManager
-from montaris.io.image_io import load_image, load_image_stack, probe_tiff, load_volume, max_projection
+from montaris.io.image_io import (
+    load_image, load_image_stack, probe_tiff, load_volume, max_projection,
+    tiff_channel_display,
+)
 from montaris.widgets.z_stack_dialog import ZStackImportDialog
 from montaris.io.roi_io import save_roi_set, load_roi_set
 from montaris.core.busy import busy_cursor, should_process_events
@@ -412,12 +416,17 @@ class MontarisApp(QMainWindow):
             # minimap / canvas refresh paths assume writeable ndarrays, and a
             # non-contiguous view here triggers subtle colormap artifacts.
             d.image_layer.data = np.ascontiguousarray(plane)
+            if d is not doc:
+                # Its saved contrast pivot belongs to the old plane.
+                d.adjustments.pop('_pivot', None)
+        # Smart Auto / Quick Boost and the contrast pivot measure the new
+        # plane before it is drawn (in either view).
+        self.adjustments_panel.set_image_data(self._adjustment_source(doc.image_layer))
         if self._composite_mode:
             self._refresh_composite()
         else:
             self.canvas.refresh_image()
             self.minimap.set_image(doc.image_layer.data)
-            self.adjustments_panel.set_image_data(doc.image_layer.data)
         # VolumeROILayer caches bbox per slice; the active slice just changed
         # so every volume-backed ROI in any affected doc needs its bbox
         # recomputed before redraw.
@@ -1115,23 +1124,31 @@ class MontarisApp(QMainWindow):
                 c.adjustments = self._adjustments
                 c.session_dir = self._session_dir
                 c.roi_import_path = self._roi_import_path
+                c.composite_mode = self._composite_mode
+                c.active_channels = tuple(self.display_panel.get_active_channels())
                 break
 
     def _on_active_cell_changed(self, cell):
         """Handle switching the active grid cell — swap all app-level refs."""
         old_canvas = self.canvas
 
-        # Save current cell state
+        # Save current cell state (including its composite state, restored
+        # when the cell becomes active again)
         self._save_cell_state()
 
-        # Restore old canvas from composite mode before switching
+        # Leave the old canvas showing what its cell shows (its composite
+        # state is saved above and restored when the cell is active again);
+        # only the app-level switch goes back to single view.
         if self._composite_mode:
+            pending = getattr(self, '_full_composite_timer', None)
+            if pending is not None and pending.isActive():
+                self._refresh_composite()  # full merge replaces a slider preview
             self._composite_mode = False
             self.display_panel.composite_cb.blockSignals(True)
             self.display_panel.composite_cb.setChecked(False)
             self.display_panel.composite_cb.blockSignals(False)
-            old_canvas.set_tint_color(self._get_active_tint())
-            old_canvas.refresh_image()
+            self._drop_inactive_display_caches()  # still the old cell's documents
+        self._cancel_deferred_composite()
 
         # Clean up in-progress tool state on old canvas
         old_canvas.clear_polygon_preview()
@@ -1193,15 +1210,13 @@ class MontarisApp(QMainWindow):
         self.properties_panel.set_layer(active_layer)
 
         # Sync adjustments
-        self.canvas._adjustments = self._adjustments
-        if hasattr(self.adjustments_panel, '_adjustments'):
-            self.adjustments_panel._adjustments = self._adjustments
-            self.adjustments_panel._sync_sliders()
+        self._set_live_adjustments(self._adjustments)
 
         # Update minimap and adjustments panel (clear if empty cell)
         if self.layer_stack.image_layer:
             self.minimap.set_image(self.layer_stack.image_layer.data)
-            self.adjustments_panel.set_image_data(self.layer_stack.image_layer.data)
+            self.adjustments_panel.set_image_data(
+                self._adjustment_source(self.layer_stack.image_layer))
         else:
             self.minimap.set_image(None)
             self.adjustments_panel.set_image_data(None)
@@ -1217,10 +1232,20 @@ class MontarisApp(QMainWindow):
             self._doc_combo.setCurrentIndex(self._active_doc_index)
         self._doc_combo.blockSignals(False)
 
-        # Sync display panel to the new cell's documents
+        # Sync display panel to the new cell's documents, restoring its
+        # channel ticks and Composite View as they were when it was left
+        checked = cell.active_channels
+        if checked is None:
+            checked = (self._active_doc_index,) if self._active_doc_index >= 0 else None
         self.display_panel.set_channels(
             [d.name for d in self._documents],
-            {self._active_doc_index} if self._active_doc_index >= 0 else None)
+            set(checked) if checked is not None else None)
+        if cell.composite_mode and self._documents:
+            self._composite_mode = True
+            self.display_panel.composite_cb.blockSignals(True)
+            self.display_panel.composite_cb.setChecked(True)
+            self.display_panel.composite_cb.blockSignals(False)
+            self._refresh_composite()
 
         # Update status
         self.canvas.refresh_overlays()
@@ -2078,7 +2103,18 @@ class MontarisApp(QMainWindow):
             if 0 <= idx < len(self._documents) and idx != self._active_doc_index:
                 self._doc_combo.setCurrentIndex(idx)
 
+    def _set_live_adjustments(self, adj):
+        """Make ``adj`` what the sliders, the canvas and the active grid cell use."""
+        self._adjustments = adj
+        self.canvas._adjustments = adj
+        if hasattr(self.adjustments_panel, '_adjustments'):
+            self.adjustments_panel._adjustments = adj
+            self.adjustments_panel._sync_sliders()
+        if hasattr(self, '_canvas_grid') and self._canvas_grid.active_cell:
+            self._canvas_grid.active_cell.adjustments = adj
+
     def _on_composite_toggled(self, checked):
+        self._cancel_deferred_composite()
         self._composite_mode = checked
         if checked:
             self._refresh_composite()
@@ -2086,36 +2122,100 @@ class MontarisApp(QMainWindow):
             # Restore single-channel view
             self.canvas.set_tint_color(self._get_active_tint())
             self.canvas.refresh_image()
+            img = self.layer_stack.image_layer
+            self.minimap.set_image(img.data if img is not None else None)
+            self._drop_inactive_display_caches()
 
-    def _refresh_composite(self):
-        """Compose all active channel documents into a single RGB image."""
+    def _drop_inactive_display_caches(self):
+        """Free the uint8 display copies of every document but the active one.
+
+        The composite keeps one per channel; the single view needs only the
+        active channel's.
+        """
+        for i, doc in enumerate(self._documents):
+            if i != self._active_doc_index and doc.image_layer is not None:
+                doc.image_layer._display_u8_cache = None
+
+    def _cancel_deferred_composite(self):
+        """Stop a pending full composite redraw (slider preview follow-up)."""
+        timer = getattr(self, '_full_composite_timer', None)
+        if timer is not None:
+            timer.stop()
+
+    def _refresh_composite(self, region=None, step=1):
+        """Compose all active channel documents into a single RGB image.
+
+        Each channel is scaled to uint8 exactly as the single-channel view
+        scales it, given its own brightness/contrast (the active channel's
+        live settings, the others' saved ones, as in ImageJ's composite
+        mode), then coloured by its tint. A channel with no tint gets the
+        default colour for its document position (red, green, blue, cyan,
+        ...), so its colour stays the same when other channels are switched
+        off.
+
+        ``region=(x0, y0, x1, y1)`` composes only that part of the image,
+        sampled every ``step`` pixels, and draws it as a preview over the
+        full image: the quick redraw while an adjustment slider moves.
+        """
+        from montaris.core.display_modes import FALSE_COLOR_LUTS, layer_display_uint8
+        if region is None:
+            self._cancel_deferred_composite()
         if not self._documents:
             return
-        active = self.display_panel.get_active_channels()
-        if not active:
-            return
         ch_arrays = []
-        for idx, i in enumerate(active):
-            if i >= len(self._documents):
+        for i in self.display_panel.get_active_channels():
+            if not 0 <= i < len(self._documents):
                 continue
             doc = self._documents[i]
-            data = doc.image_layer.data
-            # Set LUT from tint color
+            if doc.image_layer is None:
+                continue
             tint = doc.tint_color
             if tint is not None:
-                self._compositor.set_lut(idx, (tint[0] / 255.0, tint[1] / 255.0, tint[2] / 255.0))
+                rgb = (tint[0] / 255.0, tint[1] / 255.0, tint[2] / 255.0)
             else:
-                self._compositor.set_lut(idx, (1.0, 1.0, 1.0))
-            # Convert to 2D for compositor
-            if data.ndim == 2:
-                ch_arrays.append(data)
+                rgb = FALSE_COLOR_LUTS[i % len(FALSE_COLOR_LUTS)]
+            u8 = layer_display_uint8(doc.image_layer)
+            if i == self._active_doc_index:
+                adj = self._adjustments
             else:
-                ch_arrays.append(data.mean(axis=2).astype(data.dtype))
-        if not ch_arrays:
+                adj = ImageAdjustments(**doc.adjustments)
+                if (adj.contrast != 0.0 and adj._window_min < 0
+                        and '_pivot' not in doc.adjustments):
+                    # Contrast pivots on the mean of the plane shown (as
+                    # set_image_data() does for the active channel). The Z
+                    # slider drops the saved pivot when the plane changes;
+                    # measure it once and keep it.
+                    adj.set_pivot(u8)
+                    doc.adjustments['_pivot'] = adj._pivot
+            if region is not None:
+                x0, y0, x1, y1 = region
+                u8 = u8[y0:y1:step, x0:x1:step]
+            if adj is not None and not adj.is_identity():
+                u8 = adj.apply(u8)  # 256-entry table on uint8
+            # LUT index = position in ch_arrays, which is what compose() reads.
+            self._compositor.set_lut(len(ch_arrays), rgb)
+            ch_arrays.append(u8)
+        if ch_arrays:
+            composite = self._compositor.compose(ch_arrays)
+        elif region is not None:
             return
-        composite = self._compositor.compose(ch_arrays)
+        else:
+            # No channel ticked: black, at the image's size, so a stale merge
+            # or slider preview doesn't stay on screen.
+            layer = self.layer_stack.image_layer
+            if layer is None:
+                return
+            composite = np.zeros(layer.data.shape[:2] + (3,), dtype=np.uint8)
         self.canvas.set_tint_color(None)
-        self.canvas.refresh_image_from_array(composite)
+        if region is not None:
+            self.canvas.show_image_preview(composite, *region)
+            return
+        self.canvas.refresh_image_from_array(composite, apply_adjustments=False)
+        # The minimap shows what the canvas shows; a strided copy keeps it
+        # small (it is thumbnailed to the widget size anyway).
+        mini_step = max(1, max(composite.shape[:2]) // 1024)
+        self.minimap.set_image(np.ascontiguousarray(composite[::mini_step, ::mini_step]))
+        self._update_minimap_viewport()
 
     def _on_adjustments_changed(self, adjustments):
         self._adjustments = adjustments
@@ -2132,10 +2232,33 @@ class MontarisApp(QMainWindow):
         self._adj_timer.start()
 
     def _apply_adjustments(self):
+        if not self._composite_mode:
+            self.canvas.refresh_adjustments()
+            return
+        # Small image (up to LARGE_IMAGE_PIXELS, the single view's
+        # threshold too): merge it whole on every tick.
+        img = self.layer_stack.image_layer
+        if img is None or img.data.shape[0] * img.data.shape[1] <= LARGE_IMAGE_PIXELS:
+            self._refresh_composite()
+            return
+        # Large image: while the slider moves, merge only the part in view,
+        # sampled at about screen resolution (as the single view previews
+        # only the viewport), then the whole image once the slider rests.
+        region = self.canvas.visible_image_region()
+        if region is not None:
+            step = max(1, int(1.0 / self.canvas.view_scale()))
+            self._refresh_composite(region=region, step=step)
+        if not hasattr(self, '_full_composite_timer'):
+            self._full_composite_timer = QTimer(self)
+            self._full_composite_timer.setSingleShot(True)
+            self._full_composite_timer.setInterval(300)
+            self._full_composite_timer.timeout.connect(self._deferred_full_composite)
+        self._full_composite_timer.start()
+
+    def _deferred_full_composite(self):
+        """Slider at rest: merge the whole image, unless composite was switched off."""
         if self._composite_mode:
             self._refresh_composite()
-        else:
-            self.canvas.refresh_adjustments()
 
     def _on_minimap_pan(self, scene_x, scene_y):
         self.canvas.centerOn(scene_x, scene_y)
@@ -2320,10 +2443,16 @@ class MontarisApp(QMainWindow):
             first_probe = probe_tiff(paths[0])
         except Exception:
             first_probe = None
-        if first_probe is not None and first_probe.get('is_zstack'):
+        if first_probe is not None:
+            # Read Y and X by axis letter: a channels-first 'CYX' file has
+            # shape (C, H, W), so shape[0] * shape[1] would be C * H.
             shp = first_probe['shape']
-            h = shp[-2] if len(shp) >= 2 else 0
-            w = shp[-1] if len(shp) >= 1 else 0
+            ax = first_probe.get('axes') or ''
+            if len(ax) == len(shp) and 'Y' in ax and 'X' in ax:
+                h, w = shp[ax.index('Y')], shp[ax.index('X')]
+            else:
+                h = shp[-2] if len(shp) >= 2 else 0
+                w = shp[-1] if len(shp) >= 1 else 0
             first_hw = h * w
         else:
             first_data = load_image(paths[0])
@@ -2339,12 +2468,14 @@ class MontarisApp(QMainWindow):
                 ds_factor = int(item[0])
         skipped = []
         # Probe for z-stacks up-front so we can prompt once per batch.
+        probes = {}
         z_probes = {}
         for path in paths:
             try:
                 probe = probe_tiff(path)
             except Exception:
                 probe = None
+            probes[path] = probe
             if probe is not None and probe.get('is_zstack'):
                 z_probes[path] = probe
         z_mode = None        # 'max' | 'slice' | 'synced' — chosen by user
@@ -2365,6 +2496,15 @@ class MontarisApp(QMainWindow):
             if dlg.exec() != QDialog.Accepted:
                 return
             z_mode, z_slice, z_apply_batch = dlg.result_tuple
+        # Documents of the last file with an explicit channel axis that loaded
+        # as 2+ channels: they open merged in the composite view, as ImageJ
+        # shows them (and only they, not other images that happen to be open).
+        auto_channels = []
+        n_start = len(self._documents)
+        previously_checked = set(self.display_panel.get_active_channels())
+        # Z-sync group ids for this batch come from one counter, so an id
+        # handed to a file whose channels were all skipped is never reused.
+        next_group_id = self._mint_z_sync_group_id()
         with busy_cursor("Loading image...", self, log_as="io.open_image"):
             for path in paths:
                 try:
@@ -2385,15 +2525,42 @@ class MontarisApp(QMainWindow):
                         mode = None
                         slice_idx = 0
                     channels = self._channels_from_path(path, mode, slice_idx)
-                    if mode == 'synced' and sync_group_id is None:
-                        sync_group_id = self._mint_z_sync_group_id()
-                    doc_group = sync_group_id if mode == 'synced' else None
-                    for name, data, volume in channels:
+                    if mode == 'synced':
+                        if sync_group_id is None:
+                            sync_group_id = next_group_id
+                            next_group_id += 1
+                        doc_group = sync_group_id
+                    elif mode is not None and len(channels) > 1:
+                        # Slice / Max import of a multi-channel stack: its
+                        # channels still scrub Z together, or the composite
+                        # would show different planes of one sample.
+                        doc_group = next_group_id
+                        next_group_id += 1
+                    else:
+                        doc_group = None
+                    # The documents map one-to-one onto the file's C axis:
+                    # its channels, which get their ImageJ colours and
+                    # display ranges (when the file has them).
+                    probe = probes.get(path) or {}
+                    channel_file = probe.get('n_channels', 1) == len(channels) >= 2
+                    display = self._file_channel_display(path) if channel_file else None
+                    if display is None or len(display) != len(channels):
+                        display = [{'color': None, 'range': None}] * len(channels)
+                    n_before = len(self._documents)
+                    for (name, data, volume), ch in zip(channels, display):
+                        active_z = 0
+                        if mode == 'slice' and volume is not None:
+                            active_z = max(0, min(volume.shape[0] - 1, int(slice_idx)))
                         self._load_single_channel(
                             name, data, ds_factor, skipped,
                             image_path=path, volume_data=volume,
-                            z_sync_group=doc_group,
+                            z_sync_group=doc_group, tint_color=ch['color'],
+                            display_range=ch['range'], active_z=active_z,
                         )
+                    # Merge only when the channels really loaded (not all
+                    # skipped for a size mismatch).
+                    if channel_file and len(self._documents) - n_before >= 2:
+                        auto_channels = list(range(n_before, len(self._documents)))
                 except Exception as e:
                     QMessageBox.critical(self, "Error", f"Failed to load {os.path.basename(path)}:\n{e}")
         if skipped:
@@ -2405,6 +2572,15 @@ class MontarisApp(QMainWindow):
         n = len(self._documents)
         if n > 1:
             self.toast.show(f"Loaded {n} images in stack", "success")
+        # Every _load_single_channel above drew its channel alone and ticked
+        # every channel box. Composite View already on: keep the user's ticks,
+        # add the new documents and merge again, before any folder prompt.
+        names = [d.name for d in self._documents]
+        if self._composite_mode and n > n_start:
+            self.display_panel.set_channels(
+                names, previously_checked | set(range(n_start, n)))
+            with busy_cursor("Merging channels...", self, log_as="display.composite"):
+                self._refresh_composite()
 
         # Auto-load instructions file from the same folder
         folder = os.path.dirname(paths[0])
@@ -2415,6 +2591,34 @@ class MontarisApp(QMainWindow):
 
         # Auto-detect previous sessions
         self._auto_detect_session(folder)
+
+        # Switch Composite View on for the channels of a channel file that
+        # just loaded, and only those. Done after the detectors above, which
+        # look at the last-loaded document as they always have.
+        if auto_channels and not self._composite_mode:
+            self.display_panel.set_channels(names, set(auto_channels))
+            if self._active_doc_index not in auto_channels:
+                target = self._documents[auto_channels[-1]]
+                outgoing = self._active_document()
+                if outgoing is not None and outgoing.image_path != target.image_path:
+                    # A session restored above belongs to the outgoing image;
+                    # the next Save Progress must not write this one over it.
+                    self._session_dir = None
+                # Make a merged channel the one the sliders and Tint act on.
+                self._doc_combo.setCurrentIndex(auto_channels[-1])
+            # Colours as saved in the file (a mode such as First Channel left
+            # from earlier would show one grey channel).
+            combo = self.display_panel.mode_combo
+            combo.blockSignals(True)
+            combo.setCurrentIndex(combo.findData(DisplayMode.FALSE_COLOR))
+            combo.blockSignals(False)
+            self._compositor.mode = DisplayMode.FALSE_COLOR
+            with busy_cursor("Merging channels...", self, log_as="display.composite"):
+                self.display_panel.composite_cb.setChecked(True)
+        if not self._composite_mode:
+            # Single view: each _load_single_channel above cached its
+            # channel's uint8 display copy; keep only the active one's.
+            self._drop_inactive_display_caches()
 
     def _open_view_3d(self):
         """Toggle the central area between the 2D canvas and the 3D panel.
@@ -2851,6 +3055,24 @@ class MontarisApp(QMainWindow):
                 results.append((base, max_projection(volume, axis=0), volume))
         return results
 
+    @staticmethod
+    def _adjustment_source(layer):
+        """The pixels the adjustment table is applied to, for Smart Auto,
+        Quick Boost and the contrast pivot: a 2D channel's uint8 display copy
+        (which honours its ImageJ range), or the raw data of a colour image."""
+        if layer is None:
+            return None
+        from montaris.core.display_modes import layer_display_uint8
+        return layer_display_uint8(layer) if layer.data.ndim == 2 else layer.data
+
+    @staticmethod
+    def _file_channel_display(path):
+        """Per-channel ImageJ colour and range, or None (see tiff_channel_display)."""
+        try:
+            return tiff_channel_display(path)
+        except Exception:
+            return None
+
     def _mint_z_sync_group_id(self):
         """Return an unused z_sync_group id (1 + current max)."""
         existing = [
@@ -2859,8 +3081,15 @@ class MontarisApp(QMainWindow):
         ]
         return (max(existing) + 1) if existing else 1
 
-    def _load_single_channel(self, name, data, ds_factor, skipped, image_path=None, volume_data=None, z_sync_group=None):
-        """Load one image/channel into the image stack."""
+    def _load_single_channel(self, name, data, ds_factor, skipped, image_path=None, volume_data=None, z_sync_group=None, tint_color=None, display_range=None, active_z=0):
+        """Load one image/channel into the image stack.
+
+        ``tint_color`` is the channel's (R, G, B) display colour, e.g. from
+        an ImageJ LUT; None shows it grey (and default-coloured in composite).
+        ``display_range`` is the (low, high) raw range shown black..white,
+        e.g. ImageJ's saved one; None stretches the image's own min..max.
+        ``active_z`` is the plane of ``volume_data`` that ``data`` shows.
+        """
         if self._flip_on_load_act.isChecked():
             data = np.flip(data, axis=1).copy()
             if volume_data is not None and volume_data.ndim == 3:
@@ -2880,7 +3109,15 @@ class MontarisApp(QMainWindow):
             return
 
         self._save_current_document()
+        # The new doc becomes active with its own downsample factor (saved
+        # into it below, and used for Z planes and ROI export upscaling).
+        self._downsample_factor = ds_factor
         new_layer = ImageLayer(name, data)
+        new_layer.display_range = display_range
+        # The new doc becomes active: show it in its own tint and with its
+        # own (neutral) adjustments, not the previous doc's.
+        self.canvas.set_tint_color(tint_color)
+        self._set_live_adjustments(ImageAdjustments())
 
         if cur is not None:
             # Same dimensions — add to stack, keep ROIs
@@ -2888,7 +3125,6 @@ class MontarisApp(QMainWindow):
             self.canvas.refresh_image()
         else:
             # First image — set image, preserve any existing ROIs
-            self._downsample_factor = ds_factor
             has_rois = bool(self.layer_stack.roi_layers)
             if has_rois:
                 self.layer_stack.image_layer = new_layer
@@ -2904,7 +3140,7 @@ class MontarisApp(QMainWindow):
         self.undo_stack.clear()
         self.minimap.set_image(data)
         self._update_minimap_viewport()
-        self.adjustments_panel.set_image_data(data)
+        self.adjustments_panel.set_image_data(self._adjustment_source(new_layer))
 
         doc = MontageDocument(
             name=name,
@@ -2915,6 +3151,8 @@ class MontarisApp(QMainWindow):
             volume_data=volume_data,
             volume_axes='ZYX' if volume_data is not None else None,
             z_sync_group=z_sync_group,
+            tint_color=tint_color,
+            active_z=active_z,
         )
         self._documents.append(doc)
         self._active_doc_index = len(self._documents) - 1
@@ -2923,6 +3161,7 @@ class MontarisApp(QMainWindow):
         self._doc_combo.setCurrentIndex(self._active_doc_index)
         self._doc_combo.blockSignals(False)
 
+        self._update_tint_btn()
         self._update_display_channels()
         self._update_z_slider_visibility()
         self.toast.show(f"Loaded: {name}  {data.shape}", "success")
@@ -2990,6 +3229,7 @@ class MontarisApp(QMainWindow):
         self._doc_combo.blockSignals(True)
         self._doc_combo.clear()
         self._doc_combo.blockSignals(False)
+        self._cancel_deferred_composite()
         self._composite_mode = False
         self.display_panel.composite_cb.setChecked(False)
         self._update_display_channels()
@@ -4628,12 +4868,10 @@ class MontarisApp(QMainWindow):
             return
         doc = self._documents[self._active_doc_index]
         doc.image_layer = self.layer_stack.image_layer
-        doc.adjustments = {
-            'brightness': self._adjustments.brightness,
-            'contrast': self._adjustments.contrast,
-            'exposure': self._adjustments.exposure,
-            'gamma': self._adjustments.gamma,
-        }
+        # Every field, including the contrast pivot and the Smart Auto /
+        # Quick Boost window: the composite draws inactive channels from
+        # this, and switching back must restore exactly what was set.
+        doc.adjustments = dataclasses.asdict(self._adjustments)
         doc.downsample_factor = self._downsample_factor
 
     def _switch_to_document(self, index):
@@ -4650,19 +4888,25 @@ class MontarisApp(QMainWindow):
         self._downsample_factor = doc.downsample_factor
         self.layer_stack.image_layer = doc.image_layer
         # Restore adjustments before refresh so the image renders correctly
-        from montaris.core.adjustments import ImageAdjustments
-        self._adjustments = ImageAdjustments(**doc.adjustments)
-        self.canvas._adjustments = self._adjustments
-        if hasattr(self.adjustments_panel, '_adjustments'):
-            self.adjustments_panel._adjustments = self._adjustments
-            self.adjustments_panel._sync_sliders()
+        self._set_live_adjustments(ImageAdjustments(**doc.adjustments))
         self.canvas.set_tint_color(doc.tint_color)
-        self.canvas.refresh_image()
+        if doc.image_layer:
+            # Measure this channel's contrast pivot on the plane it shows now
+            # (the Z slider may have moved it since the pivot was saved),
+            # before drawing it in either view.
+            self.adjustments_panel.set_image_data(self._adjustment_source(doc.image_layer))
+        if self._composite_mode:
+            # Keep showing the merged channels; the switch only changes
+            # which channel the Tint button and the adjustment sliders act on.
+            self.canvas._display_cache = None  # colour data: previous doc's copy
+            self._refresh_composite()
+        else:
+            self.canvas.refresh_image()
+            self._drop_inactive_display_caches()
         self.canvas.refresh_overlays()
         self.undo_stack.clear()
-        if doc.image_layer:
+        if doc.image_layer and not self._composite_mode:
             self.minimap.set_image(doc.image_layer.data)
-            self.adjustments_panel.set_image_data(doc.image_layer.data)
         self._update_tint_btn()
         self._update_z_slider_visibility()
         self.toast.show(f"Switched to: {doc.name}", "info")

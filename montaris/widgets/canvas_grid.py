@@ -36,6 +36,10 @@ class GridCell:
     session_dir: str = None
     roi_import_path: str = None
     frame: QFrame = field(default=None, repr=False)
+    # Display state restored when the cell becomes active again: Composite
+    # View on/off and which channel boxes were ticked (None = active doc only).
+    composite_mode: bool = False
+    active_channels: tuple | None = None
 
     def has_content(self):
         """Return True if this cell has an image or ROIs loaded."""

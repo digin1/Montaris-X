@@ -189,6 +189,12 @@ class ImageLayer:
         self.data = data
         self.visible = True
         self._tile_pyramid = None
+        # (low, high) raw values shown as black..white, e.g. an ImageJ
+        # channel's saved range; None stretches the image's own min..max.
+        self.display_range = None
+        # (data, display_range, uint8 copy) kept by
+        # core.display_modes.layer_display_uint8; None = not computed.
+        self._display_u8_cache = None
 
     @property
     def shape(self):

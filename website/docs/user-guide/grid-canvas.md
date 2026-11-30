@@ -30,6 +30,7 @@ Each cell is a fully independent workspace — it has its own:
 - Undo/redo history
 - Image adjustments (brightness, contrast, etc.)
 - Downsample factor
+- Composite View setting and ticked channels
 - Session directory
 
 ## Switching Between Cells
