@@ -166,6 +166,8 @@ class ROINavBar(QWidget):
 class LayerPanel(QWidget):
     selection_changed = Signal(object)
     visibility_changed = Signal()
+    # One ROI's visibility tick box was toggled (the app redraws only it).
+    roi_visibility_toggled = Signal(object)
     roi_added = Signal()
     roi_removed = Signal(int)
     all_cleared = Signal()
@@ -781,7 +783,7 @@ class LayerPanel(QWidget):
                 new_visible = item.checkState() == Qt.Checked
                 if roi.visible != new_visible:
                     roi.visible = new_visible
-                    self.visibility_changed.emit()
+                    self.roi_visibility_toggled.emit(roi)
                     return
                 # Inline rename (B.9): detect text change
                 raw_text = item.text()

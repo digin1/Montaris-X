@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal, QRectF, QPointF, QTimer, QTimeLine
 from PySide6.QtGui import (
     QPixmap, QImage, QColor, QPainter, QPen, QPolygonF, QBrush, QPainterPath,
-    QTransform,
+    QTransform, QGuiApplication,
 )
 from montaris.core.selection import SelectionModel
 from montaris.core.busy import busy_cursor, should_process_events
@@ -73,6 +73,18 @@ class _ROIOverlayItem(QGraphicsItem):
 # Above this many pixels, adjustment sliders redraw only the part in view
 # (single view and composite), then the whole image once the slider rests.
 LARGE_IMAGE_PIXELS = 4_000_000
+
+# Thick outlines are computed in blocks of this many pixels per side (plus a
+# halo), so a whole-section ROI box never needs a distance map of its full size.
+_THICK_EDGE_BLOCK = 2048
+
+# Window systems where QPixmap.fromImage converts Grayscale8 / RGB888 /
+# RGBA8888 into the pixmap's own 32-bit format (new pixels), so the QImage can
+# wrap numpy memory without a copy -- on xcb only with a 24/32-bit screen (an
+# 8-bit grey X visual keeps Grayscale8). Elsewhere (e.g. a 24-bit linuxfb
+# screen) it could keep the wrapped buffer, so numpy_to_qpixmap copies first.
+# macOS ("cocoa") and Wayland were not checked, so they keep the copy.
+_PIXMAP_CONVERTS_ON = frozenset({"windows", "xcb", "offscreen"})
 
 # The background image sits below every ROI item, including the stationary
 # remainder a Move/Transform gesture puts one step below its ROI (z - 1 >= 0).
@@ -151,12 +163,31 @@ class ImageCanvas(QGraphicsView):
 
         # Prevent re-entrant refresh
         self._refreshing = False
+        # ROIs shown/hidden while a full refresh was pumping events:
+        # id -> roi, redone once that refresh returns
+        self._deferred_roi_visibility = {}
+        # True while a full refresh's threaded path pumps events (a user
+        # action can run then). A change made then (a full-refresh request,
+        # or a selection redraw for another selection, active ROI, LOD or
+        # outline width than _refresh_selection_state) sets
+        # _replay_full_refresh: one more full refresh runs when this one
+        # returns, so its older results never stick.
+        self._refresh_pumping = False
+        self._replay_full_refresh = False
+        # (selected ids, active id, LOD, outline px) a pumping full refresh
+        # drew with; None outside one
+        self._refresh_selection_state = None
 
         # LOD / viewport culling state
         self._roi_stale = set()       # ROI ids needing rasterization when visible
         self._roi_lod = {}            # id(roi) -> current LOD level
         self._roi_lod_pending = set() # ROI ids queued for LOD re-rasterization
         self._last_lod_level = 0
+        # Outline width (px) every drawn outline shares: set by a full
+        # refresh_overlays(), None once a selective render (one ROI, an edge
+        # tile, or Transform All's worker rebuild) draws an outline at
+        # another width (_note_outline_width).
+        self._last_full_boundary_px = None
         self._lod_timer = None        # debounce timer for viewport changes
         self.viewport_changed.connect(self._schedule_viewport_lod_check)
 
@@ -357,8 +388,6 @@ class ImageCanvas(QGraphicsView):
             # Compress the old layer now that it's inactive
             if old is not None and hasattr(old, 'compress'):
                 old.compress()
-            # Ensure newly active ROI is at LOD 0 so dirty compositing aligns
-            self._ensure_active_lod0(layer)
             # Sync selection BEFORE tool activation so the tool sees the
             # correct selection state.  Multi-select paths (layer panel
             # Ctrl/Shift-click) already sync _active_layer via
@@ -372,6 +401,12 @@ class ImageCanvas(QGraphicsView):
                     self._selection.set([layer])
                 finally:
                     self._in_set_active_layer = False
+            # Ensure newly active ROI is at LOD 0 so dirty compositing aligns.
+            # After the selection sync: its highlight pass already renders
+            # the new active ROI at LOD 0 (with its selected outline), and
+            # this then finds it at full resolution and does nothing, instead
+            # of a second full render of a large ROI.
+            self._ensure_active_lod0(layer)
             # Re-show bbox for new layer if tool supports it
             if tool is not None and hasattr(tool, 'on_activate'):
                 tool.on_activate(layer, self)
@@ -382,6 +417,67 @@ class ImageCanvas(QGraphicsView):
         from montaris.core.event_logger import EventLogger
         EventLogger.instance().log("tool", "set_active_layer",
             duration_ms=(time.perf_counter() - t0) * 1000)
+
+    def refresh_roi_visibility(self, roi):
+        """Show or hide one ROI's overlay after its visibility was toggled.
+
+        Draws only that ROI, as a full refresh_overlays() would draw it
+        (hiding draws nothing; an off-screen ROI waits until it is panned into
+        view); other ROIs keep what they show. Falls back to a full refresh
+        with no image, or when this ROI draws an outline and the outlines on
+        screen are at another width. During a full refresh it hides at once
+        and redoes the show/hide when that refresh returns.
+        """
+        rid = id(roi)
+        # Queued partial updates for it are superseded: a hidden ROI must not
+        # reappear when they drain, and showing renders it whole anyway.
+        self._pending_dirty.pop(rid, None)
+        self._roi_lod_pending.discard(rid)
+        if self._refreshing:
+            # A full refresh is pumping events (this is a click during it).
+            # Hide now; the refresh skips this ROI's result and the show/hide
+            # is redone once it returns.
+            self._deferred_roi_visibility[rid] = roi
+            item = self._roi_items.get(rid)
+            if not roi.visible and item is not None:
+                item.setVisible(False)
+            return
+        if self.layer_stack.image_layer is None:
+            self.refresh_overlays()   # no image: every overlay stays hidden
+            return
+        item = self._roi_items.get(rid)
+        if not roi.visible:
+            if item is not None:
+                item.setVisible(False)
+            return
+        # The outline width follows the zoom, but a zoom within one LOD level
+        # does not re-render outlines. If the outlines on screen are not all
+        # at today's width, re-render everything so this one matches them.
+        if (self._draws_outline(roi)
+                and self._last_full_boundary_px != self._boundary_thickness_px()):
+            self.refresh_overlays()
+            return
+        try:
+            index = self.layer_stack.roi_layers.index(roi)
+        except ValueError:
+            return
+        vp_rect = self.mapToScene(self.viewport().rect()).boundingRect()
+        use_culling = vp_rect.width() > 0 and vp_rect.height() > 0
+        lod = 0
+        if roi is not self._active_layer:
+            if use_culling and self._roi_off_screen(roi, vp_rect):
+                # Off-screen: the viewport check renders it once in view.
+                if item is not None:
+                    item.setVisible(False)
+                self._roi_stale.add(rid)
+                return
+            lod = self._current_lod_level()
+        t0 = time.perf_counter()
+        self._refresh_roi_item(roi, index, lod_level=lod)
+        self._note_selective_lod(roi, lod)
+        self._roi_stale.discard(rid)
+        self._report_render((time.perf_counter() - t0) * 1000,
+                            "refresh_roi_visibility")
 
     def _ensure_active_lod0(self, layer):
         """Re-render a newly active ROI at LOD 0 if it's currently at a lower resolution.
@@ -414,10 +510,13 @@ class ImageCanvas(QGraphicsView):
         old = self._active_layer
         if primary is not None and not from_set_active:
             self._active_layer = primary
-            # Ensure newly active ROI is at LOD 0 so dirty compositing aligns
-            if primary is not old:
-                self._ensure_active_lod0(primary)
         self._update_selection_highlights()
+        # Ensure newly active ROI is at LOD 0 so dirty compositing aligns.
+        # After the highlight pass, which normally renders it at LOD 0
+        # already (then this does nothing) -- not before it, which rendered
+        # a large ROI at full resolution twice.
+        if primary is not None and not from_set_active and primary is not old:
+            self._ensure_active_lod0(primary)
         _t1 = time.perf_counter()
         self._pulse_selection()
         if not from_set_active:
@@ -483,6 +582,14 @@ class ImageCanvas(QGraphicsView):
 
         gof = self.layer_stack._global_opacity_factor
         lod = self._current_lod_level()
+        # During a full refresh's event pump: replay it only if this pass
+        # draws for another selection, active ROI, LOD or outline width than
+        # the refresh started with (not, e.g., for a queued notification of a
+        # selection made just before it).
+        replay_if_drawn = (
+            self._refresh_pumping
+            and (new_selected, active_rid, lod, self._boundary_thickness_px())
+            != self._refresh_selection_state)
         for i, roi in enumerate(self.layer_stack.roi_layers):
             rid = id(roi)
             if rid in changed:
@@ -490,7 +597,26 @@ class ImageCanvas(QGraphicsView):
                 # other ROIs use viewport LOD like refresh_overlays.
                 target_lod = 0 if rid == active_rid else lod
                 self._refresh_roi_item(roi, i, gof, lod_level=target_lod)
-                self._roi_lod[rid] = target_lod
+                if replay_if_drawn:
+                    # The running full refresh drew this ROI for another
+                    # selection, active ROI, LOD or outline width: its older
+                    # result may overwrite this redraw.
+                    self._replay_full_refresh = True
+                item = self._roi_items.get(rid)
+                if item is None or not item.isVisible():
+                    self._roi_lod[rid] = target_lod
+                elif rid == active_rid:
+                    # The active ROI is always drawn whole at full resolution,
+                    # whatever the zoom or viewport: now up to date (else the
+                    # next edit's flush would draw it whole again).
+                    self._roi_lod[rid] = target_lod
+                    self._roi_stale.discard(rid)
+                    self._roi_lod_pending.discard(rid)
+                elif rid in self._roi_stale:
+                    # Keeps its mark: drawn again once it is in view.
+                    self._roi_lod[rid] = target_lod
+                else:
+                    self._note_selective_lod(roi, target_lod)
 
     def _pulse_selection(self):
         """Animated grow-then-shrink pulse on selection for visual emphasis."""
@@ -585,8 +711,7 @@ class ImageCanvas(QGraphicsView):
         if tint is not None and data.ndim == 2:
             data = _apply_tint(data, tint)
 
-        qimg = numpy_to_qimage(data)
-        pixmap = QPixmap.fromImage(qimg)
+        pixmap = numpy_to_qpixmap(data)
         self._image_item = QGraphicsPixmapItem(pixmap)
         self._image_item.setZValue(_IMAGE_Z)
         self._scene.addItem(self._image_item)
@@ -646,8 +771,7 @@ class ImageCanvas(QGraphicsView):
         has_tint = tint is not None and data.ndim == 2
 
         if not has_adj and not has_tint:
-            qimg = numpy_to_qimage(data)
-            self._image_item.setPixmap(QPixmap.fromImage(qimg))
+            self._image_item.setPixmap(numpy_to_qpixmap(data))
             return
 
         lut = adj._build_lut() if has_adj else None
@@ -666,8 +790,7 @@ class ImageCanvas(QGraphicsView):
             if has_tint and region.ndim == 2:
                 region = _apply_tint(region, tint)
 
-            qimg = numpy_to_qimage(region)
-            pixmap = QPixmap.fromImage(qimg)
+            pixmap = numpy_to_qpixmap(region)
             self._image_item.setPixmap(pixmap)
             self._image_item.setOffset(x0, y0)
 
@@ -683,8 +806,7 @@ class ImageCanvas(QGraphicsView):
             result = lut[data] if lut is not None else data
             if has_tint and result.ndim == 2:
                 result = _apply_tint(result, tint)
-            qimg = numpy_to_qimage(result)
-            self._image_item.setPixmap(QPixmap.fromImage(qimg))
+            self._image_item.setPixmap(numpy_to_qpixmap(result))
             self._image_item.setOffset(0, 0)
 
     def visible_image_region(self):
@@ -724,7 +846,7 @@ class ImageCanvas(QGraphicsView):
             self._image_preview_item = QGraphicsPixmapItem(self._image_item)
             self._image_preview_item.setAcceptedMouseButtons(Qt.NoButton)
         preview = self._image_preview_item
-        preview.setPixmap(QPixmap.fromImage(numpy_to_qimage(data)))
+        preview.setPixmap(numpy_to_qpixmap(data))
         h, w = data.shape[:2]
         preview.setPos(x0, y0)
         preview.setTransform(QTransform.fromScale((x1 - x0) / w, (y1 - y0) / h))
@@ -743,8 +865,7 @@ class ImageCanvas(QGraphicsView):
         tint = getattr(self, '_tint_color', None)
         if tint is not None and data.ndim == 2:
             data = _apply_tint(data, tint)
-        qimg = numpy_to_qimage(data)
-        self._image_item.setPixmap(QPixmap.fromImage(qimg))
+        self._image_item.setPixmap(numpy_to_qpixmap(data))
         self._image_item.setOffset(0, 0)
 
     def refresh_image_from_array(self, data, apply_adjustments=True):
@@ -758,8 +879,7 @@ class ImageCanvas(QGraphicsView):
         if (apply_adjustments and self._adjustments is not None
                 and not self._adjustments.is_identity()):
             data = self._adjustments.apply(data)
-        qimg = numpy_to_qimage(data)
-        pixmap = QPixmap.fromImage(qimg)
+        pixmap = numpy_to_qpixmap(data)
         self._image_item = QGraphicsPixmapItem(pixmap)
         self._image_item.setZValue(_IMAGE_Z)
         self._scene.addItem(self._image_item)
@@ -786,12 +906,46 @@ class ImageCanvas(QGraphicsView):
         to keep the UI responsive during rasterization.
         """
         if self._refreshing:
+            # Re-entrant: a delete, opacity change, Show All, ... made while
+            # this refresh pumps events. Redo it all once this one returns.
+            if self._refresh_pumping:
+                self._replay_full_refresh = True
             return  # prevent re-entrant calls from signal cascades
         self._refreshing = True
+        self._replay_full_refresh = False
         try:
             self._do_refresh_overlays()
         finally:
             self._refreshing = False
+            self._refresh_pumping = False
+            self._refresh_selection_state = None
+            if self._replay_full_refresh or self._deferred_roi_visibility:
+                QTimer.singleShot(0, self._after_full_refresh)
+
+    def _after_full_refresh(self):
+        """After a full refresh: redo it if something changed while it pumped
+        events, else redo the show/hide of ROIs toggled meanwhile."""
+        if self._refreshing:
+            return   # that refresh schedules this again when it returns
+        if self._replay_full_refresh:
+            self._replay_full_refresh = False
+            self._deferred_roi_visibility.clear()   # the full refresh covers them
+            self.refresh_overlays()
+            return
+        pending = self._deferred_roi_visibility
+        self._deferred_roi_visibility = {}
+        for roi in pending.values():
+            if roi in self.layer_stack.roi_layers:
+                self.refresh_roi_visibility(roi)
+
+    @staticmethod
+    def _roi_off_screen(roi, vp_rect):
+        """True when the ROI's displayed bbox lies outside ``vp_rect``."""
+        dbbox = roi.get_display_bbox()
+        if dbbox is None:
+            return False
+        y1, y2, x1, x2 = dbbox
+        return not vp_rect.intersects(QRectF(x1, y1, x2 - x1, y2 - y1))
 
     def _report_render(self, ms, render_type="overlay"):
         """Report a frame to the perf monitor if available."""
@@ -855,13 +1009,18 @@ class ImageCanvas(QGraphicsView):
         visible_jobs = []  # (index, roi, target_lod)
         for i, roi in enumerate(rois):
             rid = id(roi)
-            if use_culling and roi != self._active_layer:
-                dbbox = roi.get_display_bbox()
-                if dbbox is not None:
-                    y1, y2, x1, x2 = dbbox
-                    if not vp_rect.intersects(QRectF(x1, y1, x2 - x1, y2 - y1)):
-                        self._roi_stale.add(rid)
-                        continue
+            if not roi.visible:
+                # Hidden: hide its item wherever it is (also off-screen, so it
+                # cannot reappear when panned to); nothing to render.
+                existing = self._roi_items.get(rid)
+                if existing is not None:
+                    existing.setVisible(False)
+                self._roi_stale.discard(rid)
+                continue
+            if (use_culling and roi != self._active_layer
+                    and self._roi_off_screen(roi, vp_rect)):
+                self._roi_stale.add(rid)
+                continue
             self._roi_stale.discard(rid)
             target_lod = 0 if roi == self._active_layer else lod
             visible_jobs.append((i, roi, target_lod))
@@ -876,6 +1035,7 @@ class ImageCanvas(QGraphicsView):
         # Process in batches of pool_size to cap peak memory — each batch's
         # crops/RGBAs are freed before the next batch is submitted.
         _boundary_px = self._boundary_thickness_px()
+        self._last_full_boundary_px = _boundary_px
         if nv > 3:
             from montaris.core.workers import get_pool, worker_count
             from montaris.core.busy import should_process_events
@@ -883,6 +1043,13 @@ class ImageCanvas(QGraphicsView):
             batch_size = worker_count() * 2
             _last_pe = time.monotonic()
             job_i = 0
+            # Events (user actions) can run at should_process_events below
+            if show_progress:
+                self._refresh_selection_state = (
+                    {id(layer) for layer in self._selection.layers},
+                    id(self._active_layer) if self._active_layer else None,
+                    lod, _boundary_px)
+            self._refresh_pumping = show_progress
 
             # Get perf monitor for memory sampling during render
             _perf = getattr(self.window(), 'perf_monitor', None) if self.window() else None
@@ -922,18 +1089,28 @@ class ImageCanvas(QGraphicsView):
                 # Collect batch results before submitting next batch
                 for idx, roi, target_lod, fut in futures:
                     rid = id(roi)
-                    if fut is None:
+                    if rid in self._deferred_roi_visibility:
+                        # Shown/hidden while this refresh pumped events: this
+                        # result predates that; it is redone after the refresh.
+                        if fut is not None:
+                            fut.result()
+                    elif fut is None:
                         existing = self._roi_items.get(rid)
                         if existing is not None:
                             existing.setVisible(False)
+                        self._roi_lod[rid] = target_lod
                     else:
                         result = fut.result()
                         self._apply_roi_rgba_result(roi, idx, result)
-                    self._roi_lod[rid] = target_lod
+                        self._roi_lod[rid] = target_lod
                     job_i += 1
                     if show_progress:
                         self._progress_bar.setValue(job_i)
                         _last_pe = should_process_events(_last_pe)
+            # No more event pumps. Reset before the closing selection pass
+            # below: its redraws are this refresh's own, not a change a user
+            # made meanwhile, so they must not replay the whole refresh.
+            self._refresh_pumping = False
         else:
             # Sequential path for small counts
             for job_i, (idx, roi, target_lod) in enumerate(visible_jobs):
@@ -1017,9 +1194,18 @@ class ImageCanvas(QGraphicsView):
         # rebuild misses pixels the user just painted.
         layer.invalidate_bbox()
         layer.clear_dirty()
+        rid = id(layer)
+        was_stale = rid in self._roi_stale
         self._render_dirty_region(layer, dirty_bbox, lod_level=0)
-        self._roi_stale.discard(id(layer))
-        self._roi_lod[id(layer)] = 0
+        if (self.layer_stack.image_layer is None or not layer.visible
+                or rid in self._roi_stale):
+            # Not drawn now: no image, hidden (drawn whole when shown), or
+            # still stale off-screen (the viewport check draws it once in view).
+            return
+        if not was_stale:
+            # (A stale one was just drawn whole by _render_dirty_region,
+            # which recorded the LOD it used.)
+            self._roi_lod[rid] = 0
         if layer in self._selection.layers:
             self._update_selection_highlights()
         # Skip the progress flash on the fast path (sub-50 ms): the
@@ -1031,7 +1217,7 @@ class ImageCanvas(QGraphicsView):
         """Throttled partial refresh: accumulate dirty region, render on timer."""
         if layer is None or not getattr(layer, 'is_roi', False):
             return
-        self._roi_stale.discard(id(layer))
+        # (A stale ROI stays stale until _render_dirty_region draws it whole.)
 
         dy1, dy2, dx1, dx2 = dirty_bbox
         if dy2 <= dy1 or dx2 <= dx1:
@@ -1076,9 +1262,9 @@ class ImageCanvas(QGraphicsView):
           (fresh-eyes M2).
         * The mask is cropped with a ``2 * thickness`` pad — the
           inflated output PLUS another ``thickness`` of neighbourhood
-          context so ``_compute_thick_edge`` can do its single thin-edge
-          scan + ``thickness - 1`` dilation iterations correctly at
-          every output voxel (Codex HIGH #1).
+          context so ``_compute_thick_edge`` (thin-edge scan, then every
+          pixel within ``thickness - 1`` city-block distance of it) is
+          correct at every output voxel (Codex HIGH #1).
 
         Returns True on success, False to let the caller fall back to
         the full-ROI ``_refresh_roi_item`` path. Any exception during
@@ -1128,9 +1314,10 @@ class ImageCanvas(QGraphicsView):
         ox2_o = min(w, dx2 + thickness)
         # Mask context for the edge computation needs another
         # ``thickness`` of pad on top of that: ``_compute_thick_edge``
-        # first detects the thin edge (1-voxel neighbourhood) then
-        # dilates ``thickness - 1`` times, so a pixel inside the output
-        # region depends on mask values up to ``thickness`` voxels
+        # first detects the thin edge (1-voxel neighbourhood) then keeps
+        # pixels within ``thickness - 1`` (city-block) of it, so a pixel
+        # inside the output region depends on mask values up to
+        # ``thickness`` voxels
         # outside it (Codex review HIGH #1 — the prior +1 pad let a
         # nearby pre-existing structure poison thick boundaries).
         py1 = max(0, oy1 - thickness)
@@ -1214,6 +1401,7 @@ class ImageCanvas(QGraphicsView):
             p.end()
             existing.updateDirty(QRectF(ox1_o - ox, oy1 - oy, ow, oh))
             existing.setVisible(True)
+            self._note_outline_width(thickness)
             return True
         except Exception:
             # QImage/QPainter or numpy edge cases — let _refresh_roi_item
@@ -1222,10 +1410,52 @@ class ImageCanvas(QGraphicsView):
             return False
 
     def _render_dirty_region(self, layer, dirty_bbox, lod_level=0):
-        """Render a single dirty region onto the layer's pixmap item."""
+        """Bring the layer's overlay up to date after an edit in ``dirty_bbox``.
+
+        Normally patches just that region (or its edge tile); when its item
+        is drawn at a lower LOD (scaled) or the edge tile cannot be applied,
+        the whole ROI is redrawn instead. With no image, or when the ROI is
+        hidden, only keeps its item hidden. A stale ROI is drawn whole,
+        unless it is inactive and off-screen: then it is hidden until the
+        viewport check draws it.
+        """
         dy1, dy2, dx1, dx2 = dirty_bbox
         dh, dw = dy2 - dy1, dx2 - dx1
         if dh <= 0 or dw <= 0:
+            return
+
+        rid = id(layer)
+        existing = self._roi_items.get(rid)
+        if self.layer_stack.image_layer is None or not layer.visible:
+            # Hidden (or no image): keep it hidden. Showing it renders the
+            # whole ROI anew.
+            if existing is not None:
+                existing.setVisible(False)
+            return
+        if rid in self._roi_stale:
+            # Its item is missing or out of date (culled off-screen by a full
+            # refresh, or shown while off-screen): patching it would leave the
+            # rest wrong. Off-screen and inactive: hide it and let the viewport
+            # check render it whole once in view. Otherwise render it whole now.
+            vp_rect = self.mapToScene(self.viewport().rect()).boundingRect()
+            if (layer is not self._active_layer
+                    and vp_rect.width() > 0 and vp_rect.height() > 0
+                    and self._roi_off_screen(layer, vp_rect)):
+                if existing is not None:
+                    existing.setVisible(False)
+                self._schedule_viewport_lod_check()
+                return
+            try:
+                index = self.layer_stack.roi_layers.index(layer)
+            except ValueError:
+                return
+            # Inactive: at the viewport's LOD, as the viewport check would draw
+            # it (not the dirty path's full resolution).
+            target_lod = (0 if layer is self._active_layer
+                          else self._current_lod_level())
+            self._refresh_roi_item(layer, index, lod_level=target_lod)
+            self._roi_stale.discard(rid)
+            self._note_selective_lod(layer, target_lod)
             return
 
         # If the existing pixmap is rendered at a non-1 scale (it was
@@ -1234,8 +1464,6 @@ class ImageCanvas(QGraphicsView):
         # downsampled image at the wrong position. Decline both branches
         # (edge-tile and solid) — fall through to a full LOD-0 rebuild
         # via ``_refresh_roi_item`` (Codex review HIGH).
-        rid = id(layer)
-        existing = self._roi_items.get(rid)
         if existing is not None:
             try:
                 if abs(existing.scale() - 1.0) > 1e-6:
@@ -1259,8 +1487,8 @@ class ImageCanvas(QGraphicsView):
         fill_mode = self.layer_stack.fill_mode
         is_selected = self._selection.contains(layer)
         # During an active stroke skip the edge tile (it costs tens of
-        # ms per flush at low zoom because of the thickness-sized
-        # binary_dilation chain). The user sees a solid-fill update for
+        # ms per flush at low zoom because of the thickness-wide
+        # outline growth). The user sees a solid-fill update for
         # the freshly-painted region and the proper thick edge appears
         # once on release via ``refresh_dirty_region``. Without this
         # gate continuous drags stutter every few move events as the
@@ -1376,7 +1604,7 @@ class ImageCanvas(QGraphicsView):
         rid = id(roi)
         existing = self._roi_items.get(rid)
 
-        if not roi.visible:
+        if self.layer_stack.image_layer is None or not roi.visible:
             if existing is not None:
                 existing.setVisible(False)
             return
@@ -1410,7 +1638,10 @@ class ImageCanvas(QGraphicsView):
                 scale_factor = factor
 
         rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
-        thickness = max(1, self._boundary_thickness_px() // scale_factor)
+        boundary_px = self._boundary_thickness_px()
+        if self._draws_outline(roi):
+            self._note_outline_width(boundary_px)
+        thickness = max(1, boundary_px // scale_factor)
         # Boundary color: cyan for active, yellow for all others
         if is_selected:
             bc = self.layer_stack.active_boundary_color
@@ -1492,6 +1723,10 @@ class ImageCanvas(QGraphicsView):
             existing.setScale(scale_factor)
         else:
             existing.setScale(1)
+        # Worker results (Transform All's rebuild) can carry an outline at
+        # another width than the last full refresh's.
+        if self._draws_outline(roi):
+            self._note_outline_width(self._boundary_thickness_px())
 
     # ------------------------------------------------------------------
     # Brush cursor preview
@@ -1803,8 +2038,32 @@ class ImageCanvas(QGraphicsView):
     # LOD / viewport culling
     # ------------------------------------------------------------------
 
+    def _note_selective_lod(self, roi, lod):
+        """Record that ``roi`` was just drawn whole at ``lod`` outside a full
+        refresh or the viewport check. An inactive ROI drawn at a zoom the
+        viewport check has not settled on yet is queued for it, so a quick
+        zoom back is not left at this LOD. (If the zoom settles on ``lod``
+        after all, the check draws it once more: harmless.)"""
+        rid = id(roi)
+        self._roi_lod[rid] = lod
+        if roi is not self._active_layer and lod != self._last_lod_level:
+            self._roi_lod_pending.add(rid)
+        else:
+            self._roi_lod_pending.discard(rid)
+
+    def _draws_outline(self, roi):
+        """True when ``roi``'s overlay includes an outline."""
+        return (self.layer_stack.fill_mode != 'solid'
+                or self._selection.contains(roi))
+
+    def _note_outline_width(self, px):
+        """An outline was just drawn ``px`` wide. If that is not the last full
+        refresh's width, the next show of an outlined ROI re-renders all."""
+        if px != self._last_full_boundary_px:
+            self._last_full_boundary_px = None
+
     def _boundary_thickness_px(self):
-        """Dilation radius for boundary rendering at current zoom."""
+        """Outline width in image pixels at the current zoom."""
         zoom = max(0.01, abs(self.transform().m11()))
         base = self.layer_stack.boundary_thickness
         return max(1, int(round(base / zoom)))
@@ -1833,6 +2092,14 @@ class ImageCanvas(QGraphicsView):
 
     def _on_viewport_changed_lod(self):
         """Rasterize stale/pending ROIs in small batches to avoid UI hitches."""
+        if self.layer_stack.image_layer is None:
+            return   # no image: no overlays are drawn
+        if self._refreshing:
+            # A full refresh is pumping events: its later results (at the LOD
+            # it started with) would overwrite these redraws. Check again
+            # once it has returned; _last_lod_level is left as it set it.
+            self._schedule_viewport_lod_check()
+            return
         # Skip LOD updates while a tool is actively dragging (transform/move preview)
         tool = self._tool
         if tool and (getattr(tool, '_dragging', False) or getattr(tool, '_moving', False)):
@@ -1855,6 +2122,8 @@ class ImageCanvas(QGraphicsView):
         # On LOD change, queue visible ROIs at wrong LOD for update
         if lod_changed:
             for roi in rois:
+                if not roi.visible:
+                    continue   # drawn when shown (refresh_roi_visibility)
                 rid = id(roi)
                 target_lod = 0 if roi == self._active_layer else lod
                 if self._roi_lod.get(rid) != target_lod and rid not in self._roi_stale:
@@ -1869,6 +2138,14 @@ class ImageCanvas(QGraphicsView):
 
         for i, roi in enumerate(rois):
             rid = id(roi)
+            if not roi.visible:
+                # Hidden: nothing to draw, and no batch budget spent on it.
+                existing = self._roi_items.get(rid)
+                if existing is not None:
+                    existing.setVisible(False)
+                self._roi_stale.discard(rid)
+                self._roi_lod_pending.discard(rid)
+                continue
             target_lod = 0 if roi == self._active_layer else lod
 
             is_stale = rid in self._roi_stale
@@ -1881,6 +2158,10 @@ class ImageCanvas(QGraphicsView):
             if is_stale:
                 dbbox = roi.get_display_bbox()
                 if dbbox is None:
+                    # Emptied while stale: drop its old pixels too.
+                    existing = self._roi_items.get(rid)
+                    if existing is not None:
+                        existing.setVisible(False)
                     self._roi_stale.discard(rid)
                     continue
                 y1, y2, x1, x2 = dbbox
@@ -2149,6 +2430,37 @@ class ImageCanvas(QGraphicsView):
 # ------------------------------------------------------------------
 
 def numpy_to_qimage(array):
+    """QImage owning a copy of ``array``'s pixels (uint8, or scaled to it)."""
+    img, _buf = _qimage_view(array)
+    return img.copy()
+
+
+def numpy_to_qpixmap(array):
+    """QPixmap of ``array``, without numpy_to_qimage's extra full copy.
+
+    On the window systems in _PIXMAP_CONVERTS_ON (xcb only on a 24/32-bit
+    screen), QPixmap.fromImage converts these formats (Grayscale8, RGB888,
+    RGBA8888) to the pixmap's own 32-bit format, writing new pixels, so the
+    QImage can wrap the array's memory for the duration of the call.
+    Elsewhere the image is copied first, as before.
+    """
+    img, buf = _qimage_view(array)
+    platform = QGuiApplication.platformName()
+    screen = QGuiApplication.primaryScreen() if platform == "xcb" else None
+    if (platform not in _PIXMAP_CONVERTS_ON
+            or (screen is not None and screen.depth() < 24)):
+        img = img.copy()   # the pixmap might keep the wrapped buffer
+    pixmap = QPixmap.fromImage(img)
+    del img, buf
+    return pixmap
+
+
+def _qimage_view(array):
+    """Return (QImage over the pixels, the uint8 buffer it uses).
+
+    The QImage does not own its pixels: keep the buffer alive while the
+    image is in use, or copy the image.
+    """
     if array.ndim == 2:
         h, w = array.shape
         if array.dtype != np.uint8:
@@ -2160,7 +2472,7 @@ def numpy_to_qimage(array):
         else:
             arr = np.ascontiguousarray(array)
         img = QImage(arr.data, w, h, w, QImage.Format_Grayscale8)
-        return img.copy()
+        return img, arr
 
     elif array.ndim == 3:
         h, w, c = array.shape
@@ -2176,15 +2488,15 @@ def numpy_to_qimage(array):
         if c == 1:
             arr = np.ascontiguousarray(arr[:, :, 0])
             img = QImage(arr.data, w, h, w, QImage.Format_Grayscale8)
-            return img.copy()
+            return img, arr
 
         arr = np.ascontiguousarray(arr)
         if c == 3:
             img = QImage(arr.data, w, h, w * 3, QImage.Format_RGB888)
-            return img.copy()
+            return img, arr
         elif c == 4:
             img = QImage(arr.data, w, h, w * 4, QImage.Format_RGBA8888)
-            return img.copy()
+            return img, arr
 
     raise ValueError(f"Unsupported array shape: {array.shape}")
 
@@ -2219,27 +2531,55 @@ def _compute_edge(mask):
 
 
 def _compute_thick_edge(mask, thickness=1):
-    """Return boolean thick-edge array by dilating the thin edge.
+    """Return a boolean outline: every pixel within city-block distance
+    ``thickness - 1`` of the ROI's thin edge.
 
-    Pads the mask so exterior dilation isn't clipped at the bbox boundary.
+    Pads the mask so the outward growth isn't clipped at the bbox boundary.
     """
     if thickness <= 1:
         thin = _compute_edge(mask)
         return thin
-    from scipy.ndimage import binary_dilation, generate_binary_structure
-    # Pad so outward dilation has room to expand at bbox edges
+    from scipy.ndimage import (binary_dilation, distance_transform_cdt,
+                               generate_binary_structure)
+    # Pad so the outward growth has room at bbox edges
     pad = thickness
     padded = np.pad(mask, pad, mode='constant', constant_values=0)
     thin = _compute_edge(padded)
-    struct = generate_binary_structure(2, 1)
-    iterations = thickness - 1  # each iteration grows 1px with cross kernel
-    thick = binary_dilation(thin, structure=struct, iterations=iterations)
-    # Limit to ROI interior + immediate exterior
-    filled = padded > 0
-    exterior = binary_dilation(filled, structure=struct, iterations=iterations)
-    result = thick & exterior
+    # Grow the thin edge by ``thickness - 1`` px with the cross kernel, i.e.
+    # keep every pixel within that city-block distance of the edge. (The
+    # thin edge lies inside the ROI, so this never reaches further from the
+    # ROI than the same distance: no separate "near the ROI" mask needed.)
+    k = thickness - 1
+    if not thin.any():
+        thick = thin
+    elif k <= 2:
+        thick = binary_dilation(thin, structure=generate_binary_structure(2, 1),
+                                iterations=k)
+    else:
+        # One distance-transform pass instead of k dilation passes over the
+        # whole ROI box (k is ~10 when zoomed out on a large section). Done in
+        # blocks with a k-pixel halo: a pixel within distance k of an edge
+        # pixel has it within k rows and k columns, i.e. inside its block's
+        # halo, so each block's result is exact. Blocks bound the scratch
+        # memory (scipy builds int64 then int32 distances: ~15 B/px).
+        thick = np.zeros_like(thin)
+        height, width = thin.shape
+        block = _THICK_EDGE_BLOCK
+        for top in range(0, height, block):
+            bottom = min(height, top + block)
+            h_top, h_bottom = max(0, top - k), min(height, bottom + k)
+            for left in range(0, width, block):
+                right = min(width, left + block)
+                h_left, h_right = max(0, left - k), min(width, right + k)
+                tile = thin[h_top:h_bottom, h_left:h_right]
+                if not tile.any():
+                    continue
+                dist = distance_transform_cdt(~tile, metric='taxicab')
+                thick[top:bottom, left:right] = dist[
+                    top - h_top:bottom - h_top,
+                    left - h_left:right - h_left] <= k
     # Crop back to original dimensions
-    return result[pad:-pad, pad:-pad]
+    return thick[pad:-pad, pad:-pad]
 
 
 def _compute_roi_rgba_from_crop(mask_crop, color, opacity, fill_mode, lod_level,

@@ -700,6 +700,7 @@ class MontarisApp(QMainWindow):
         self.tool_panel.fit_to_window_requested.connect(lambda: self.canvas.fit_to_window())
         self.layer_panel.selection_changed.connect(self._on_layer_selected)
         self.layer_panel.visibility_changed.connect(self._on_layers_changed)
+        self.layer_panel.roi_visibility_toggled.connect(self._on_roi_visibility_toggled)
         self.layer_panel.roi_added.connect(self._on_roi_added)
         self.layer_panel.roi_removed.connect(self._on_roi_removed)
         self.layer_panel.all_cleared.connect(self._on_all_cleared)
@@ -1541,7 +1542,11 @@ class MontarisApp(QMainWindow):
         if layer:
             layer.visible = not layer.visible
             self.layer_panel.refresh()
-            self.canvas.update()
+            if getattr(layer, 'is_roi', False):
+                # Hide/show it on the canvas and in 3D, as the tick box does
+                self._on_roi_visibility_toggled(layer)
+            else:
+                self.canvas.update()
 
     def _expand_right_to_layers(self):
         """Expand right sidebar showing the layer panel."""
@@ -1609,6 +1614,14 @@ class MontarisApp(QMainWindow):
         keyset check inside ``refresh_labels_meta_only``.
         """
         self.canvas.refresh_overlays()
+        if self._view3d_panel is not None:
+            self._view3d_panel.refresh_labels_meta_only()
+
+    def _on_roi_visibility_toggled(self, roi):
+        """One ROI shown/hidden (its tick box, or the toolbar eye button):
+        redraw only that ROI (a full refresh re-rendered every ROI, up to
+        ~1 s on big sections) and refresh the 3D overlay."""
+        self.canvas.refresh_roi_visibility(roi)
         if self._view3d_panel is not None:
             self._view3d_panel.refresh_labels_meta_only()
 
