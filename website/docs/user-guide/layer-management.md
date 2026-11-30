@@ -51,6 +51,13 @@ Each ROI can be displayed in one of three fill modes (set in the Properties Pane
 - Selected ROIs can be moved, transformed, or deleted together
 - The selection syncs bidirectionally with the canvas — clicking an ROI on the canvas selects its layer, and vice versa
 
+## Sorting
+
+- Click **A-Z** (next to *Show All*) to list ROIs alphabetically by name; click it again to return to the original order.
+- Sorting changes only the list: ROI numbers, drawing order and exported files stay the same.
+- Names are compared ignoring case, character by character, so layer suffixes keep their anatomical order (MO1, MO23, MO5, MO6a).
+- **Previous / Next** follow the order shown. Drag-to-reorder, *Insert Above/Below* and *Move To Position* are off while sorted.
+
 ## ROI Navigation Bar
 
 At the top of the Layer Panel, the **Nav Bar** provides quick navigation:

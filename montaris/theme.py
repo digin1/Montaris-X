@@ -201,6 +201,20 @@ def layer_btn_style():
     )
 
 
+def layer_toggle_btn_style():
+    """CSS for an on/off layer panel button (e.g. A-Z sort): layer_btn_style
+    plus the tool buttons' blue look while it is on."""
+    if is_dark():
+        return layer_btn_style() + (
+            "QPushButton:checked { background: #2a5a8a; border-color: #5a9ad5;"
+            " color: #fff; }"
+        )
+    return layer_btn_style() + (
+        "QPushButton:checked { background: #b8d4ef; border-color: #4a8abf;"
+        " color: #1a3a5a; }"
+    )
+
+
 def slider_style():
     """CSS for QSlider (brush size, opacity, adjustments)."""
     if is_dark():

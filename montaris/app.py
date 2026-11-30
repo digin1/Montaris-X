@@ -1648,9 +1648,9 @@ class MontarisApp(QMainWindow):
         self.canvas.refresh_overlays()
         self.layer_panel.refresh()
 
-        # Auto-select the new ROI
-        last_row = self.layer_panel.list_widget.count() - 1
-        self.layer_panel.list_widget.setCurrentRow(last_row)
+        # Auto-select the new ROI (its row, wherever an A-Z sort put it)
+        row = self.layer_panel.row_for_roi_index(len(self.layer_stack.roi_layers) - 1)
+        self.layer_panel.list_widget.setCurrentRow(row)
         # Switch to Brush only if current tool isn't a drawing tool
         current = getattr(self.canvas._tool, 'name', None)
         if current is None or current in self._NON_DRAWING_TOOLS:
@@ -2739,12 +2739,9 @@ class MontarisApp(QMainWindow):
             except ValueError:
                 roi_idx = None
             if roi_idx is not None:
-                for row in range(lw.count()):
-                    item = lw.item(row)
-                    data = item.data(Qt.UserRole) if item is not None else None
-                    if data and data[0] == "roi" and data[1] == roi_idx:
-                        lw.setCurrentRow(row)
-                        break
+                row = self.layer_panel.row_for_roi_index(roi_idx)
+                if row >= 0:
+                    lw.setCurrentRow(row)
         self._on_layer_selected(layer)
 
     def _on_3d_label_added(self, doc, label_id):
@@ -5131,6 +5128,17 @@ class MontarisApp(QMainWindow):
             for idx in sorted(indices):
                 if 0 <= idx < len(self.layer_stack.roi_layers):
                     entries.append((idx, self.layer_stack.roi_layers[idx]))
+            # The ROI to select afterwards: the next survivor down the list
+            # as shown (A-Z when sorted), else the nearest one above it. In
+            # stack order this is the same ROI the stack rule below picks.
+            removed_ids = {id(l) for _, l in entries}
+            shown = self.layer_panel.shown_rois()
+            hit = [i for i, r in enumerate(shown) if id(r) in removed_ids]
+            next_roi = None
+            if hit:
+                below = [r for r in shown[hit[0] + 1:] if id(r) not in removed_ids]
+                above = [r for r in shown[:hit[0]] if id(r) not in removed_ids]
+                next_roi = below[0] if below else (above[-1] if above else None)
             # Build the undo command FIRST — it snapshots 3D voxels + meta
             # while the labels volume still carries them. Releasing before
             # the snapshot would leave undo with nothing to restore.
@@ -5153,7 +5161,12 @@ class MontarisApp(QMainWindow):
             # Now emit signals after state is consistent
             self.layer_stack.changed.emit()
             # Select adjacent ROI if available
-            if self.layer_stack.roi_layers:
+            if hit:
+                if next_roi is not None:
+                    self.canvas.set_active_layer(next_roi)
+            elif self.layer_stack.roi_layers:
+                # None of the deleted ROIs was listed (a hidden 2D ROI while
+                # the 3D viewer is open): keep the stack rule.
                 new_idx = min(first_idx, len(self.layer_stack.roi_layers) - 1)
                 self.canvas.set_active_layer(self.layer_stack.roi_layers[new_idx])
             self.canvas.refresh_overlays()
@@ -5196,9 +5209,12 @@ class MontarisApp(QMainWindow):
             from montaris.core.event_logger import EventLogger
             EventLogger.instance().log("undo", "undo", bytes=getattr(cmd, 'byte_size', 0))
             self._refresh_affected_layers(cmd)
+            # Rebuild the ROI list before selecting: an added/restored ROI
+            # has no row yet, and the rows must match the stack for the
+            # selected ROI's row to be found (in either list order).
+            self.layer_panel.refresh()
             self._auto_select_roi_from_command(cmd)
             self._refresh_tool_after_undo()
-            self.layer_panel.refresh()
 
     def redo(self):
         cmd = self.undo_stack.redo()
@@ -5206,9 +5222,12 @@ class MontarisApp(QMainWindow):
             from montaris.core.event_logger import EventLogger
             EventLogger.instance().log("undo", "redo", bytes=getattr(cmd, 'byte_size', 0))
             self._refresh_affected_layers(cmd)
+            # Rebuild the ROI list before selecting: an added/restored ROI
+            # has no row yet, and the rows must match the stack for the
+            # selected ROI's row to be found (in either list order).
+            self.layer_panel.refresh()
             self._auto_select_roi_from_command(cmd)
             self._refresh_tool_after_undo()
-            self.layer_panel.refresh()
 
     def _refresh_tool_after_undo(self):
         """Clear and rebuild active tool visuals at the correct position.
@@ -5350,8 +5369,8 @@ class MontarisApp(QMainWindow):
             return
         self.canvas.set_active_layer(roi)
         self.properties_panel.set_layer(roi)
-        # Update layer panel selection (row 0 is image, roi rows start at 1)
-        row = idx + (1 if self.layer_stack.image_layer else 0)
+        # Update layer panel selection (the ROI's row, wherever an A-Z sort put it)
+        row = self.layer_panel.row_for_roi_index(idx)
         self.layer_panel._updating = True
         self.layer_panel.list_widget.setCurrentRow(row)
         self.layer_panel._updating = False

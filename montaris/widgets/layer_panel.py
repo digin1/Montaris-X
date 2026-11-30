@@ -174,12 +174,23 @@ class LayerPanel(QWidget):
     def __init__(self, layer_stack, parent=None):
         super().__init__(parent)
         self.layer_stack = layer_stack
+        # The ROI list as it was at the last refresh(). Each row's ("roi", i)
+        # data indexes this snapshot. refresh(), _row_for_roi,
+        # _on_external_selection_changed, _step_roi and shown_rois resolve
+        # rows through it, so they stay right between a stack change (drag,
+        # move, insert, undo) and the next refresh. The click/edit/menu
+        # handlers index the live stack instead and rely on refresh()
+        # following every roi_layers change.
+        self._listed_rois = ()
         self._updating = False
         self._selection_model = None
         # When True the panel shows only VolumeROILayers — toggled by the
         # main app while the 3D viewer is open, so 2D-only ROIs don't clutter
         # the list (they can't be painted/erased in 3D anyway).
         self._mode_3d = False
+        # When True the list shows ROIs A-Z by name. Display only: the
+        # layer stack keeps its order (drawing order, exports, numbering).
+        self._sort_alpha = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
@@ -195,7 +206,21 @@ class LayerPanel(QWidget):
         self.show_all_cb.setChecked(True)
         self.show_all_cb.setStyleSheet(_theme.checkbox_style())
         self.show_all_cb.toggled.connect(self._toggle_all_visibility)
-        layout.addWidget(self.show_all_cb)
+        top_row = QHBoxLayout()
+        top_row.addWidget(self.show_all_cb)
+        top_row.addStretch()
+        # Sort toggle: list A-Z by name, click again for the original order.
+        self.sort_btn = _qta_btn('fa6s.arrow-down-a-z', "A-Z")
+        self.sort_btn.setCheckable(True)
+        self.sort_btn.setToolTip(
+            "List ROIs alphabetically by name (click again for the original order).\n"
+            "Only the list changes: ROI numbers, drawing order and exports stay the same.\n"
+            "Drag-to-reorder, Insert Above/Below and Move To Position are off while sorted."
+        )
+        self.sort_btn.setStyleSheet(_theme.layer_toggle_btn_style())
+        self.sort_btn.toggled.connect(self.set_sort_alphabetical)
+        top_row.addWidget(self.sort_btn)
+        layout.addLayout(top_row)
 
         # Nav bar (G.13)
         self.nav_bar = ROINavBar(self)
@@ -304,6 +329,7 @@ class LayerPanel(QWidget):
                     self.clear_all_btn, self.prev_roi_btn, self.next_roi_btn,
                     self.overlay_btn):
             btn.setStyleSheet(lb)
+        self.sort_btn.setStyleSheet(_theme.layer_toggle_btn_style())
         self.show_all_cb.setStyleSheet(_theme.checkbox_style())
         self.list_widget.setStyleSheet(_theme.list_widget_style())
         if _HAS_QTA:
@@ -315,6 +341,7 @@ class LayerPanel(QWidget):
             self.clear_all_btn.setIcon(qta.icon('fa6s.trash-can', color=color))
             self.prev_roi_btn.setIcon(qta.icon('fa6s.chevron-left', color=color))
             self.next_roi_btn.setIcon(qta.icon('fa6s.chevron-right', color=color))
+            self.sort_btn.setIcon(qta.icon('fa6s.arrow-down-a-z', color=color))
             icon_name = getattr(self.overlay_btn, '_qta_name', 'fa6s.eye')
             self.overlay_btn.setIcon(qta.icon(icon_name, color=color))
         # Rebuild ROI item icons so number text matches the new theme
@@ -323,9 +350,13 @@ class LayerPanel(QWidget):
     def refresh(self):
         self._updating = True
         prev_row = self.list_widget.currentRow()
+        # Remember which ROI was current, so it stays current even when it
+        # moves to another row (A-Z after a rename, a drag, Move To, insert).
+        prev_roi = self._roi_for_list_item(self.list_widget.currentItem())
         self.list_widget.clear()
 
         roi_layers = self.layer_stack.roi_layers
+        self._listed_rois = tuple(roi_layers)
         # In 3D mode, hide 2D-only ROIs — they can't be painted/erased in
         # the 3D view and would just be dead rows for the user. The full
         # roi_layers list is still what ``data[1]`` indexes into below, so
@@ -415,6 +446,11 @@ class LayerPanel(QWidget):
                 return int(counts.get(lid, 0))
             return int(counts[lid]) if lid < counts.size else 0
 
+        # (name, position, item) per listed ROI in stack order; added to the
+        # list afterwards, A-Z when sorting. The "(n)" number is the ROI's
+        # place in the unsorted list (the stack, or the 3D-only subset while
+        # the 3D viewer is open), so it is the same in either order.
+        entries = []
         for display_idx, (i, roi) in enumerate(visible_rois):
             icon = self._color_icon(roi.color, number=display_idx + 1)
             # 3D ROIs: report whole-volume voxel count via the cached
@@ -427,7 +463,7 @@ class LayerPanel(QWidget):
                 item.setData(Qt.UserRole, ("roi", i))
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEditable)
                 item.setCheckState(Qt.Checked if roi.visible else Qt.Unchecked)
-                self.list_widget.addItem(item)
+                entries.append((roi.name, display_idx, item))
                 continue
             bbox = roi.get_bbox()
             if bbox is None:
@@ -444,16 +480,116 @@ class LayerPanel(QWidget):
             item.setData(Qt.UserRole, ("roi", i))
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEditable)
             item.setCheckState(Qt.Checked if roi.visible else Qt.Unchecked)
+            entries.append((roi.name, display_idx, item))
+
+        if self._sort_alpha:
+            # Case-insensitive A-Z; equal names keep stack order. Plain
+            # character order (not "natural" number order) keeps Allen layer
+            # suffixes in anatomical order: MO1, MO23, MO5, MO6a, MO6b.
+            entries.sort(key=lambda e: (e[0].casefold(), e[1]))
+        for _name, _pos, item in entries:
             self.list_widget.addItem(item)
 
         # Update nav bar (G.13) — reuse precomputed pixel counts
         self._update_nav_bar(px_counts)
 
-        # Restore previous selection if still valid
-        if 0 <= prev_row < self.list_widget.count():
-            self.list_widget.setCurrentRow(prev_row)
+        # Restore the previous selection: the same ROI if it is still listed,
+        # else the same row.
+        row = self._row_for_roi(prev_roi) if prev_roi is not None else -1
+        if row < 0 and 0 <= prev_row < self.list_widget.count():
+            row = prev_row
+        if row >= 0:
+            self.list_widget.setCurrentRow(row)
 
         self._updating = False
+
+    def set_sort_alphabetical(self, enabled):
+        """List ROIs A-Z by name (True) or in their stack order (False).
+
+        Display only: the layer stack keeps its order. Drag-to-reorder is
+        off while sorted, since a drop there would make the A-Z order the
+        real order.
+        """
+        enabled = bool(enabled)
+        if self.sort_btn.isChecked() != enabled:
+            self.sort_btn.setChecked(enabled)  # re-enters through toggled
+            return
+        if self._sort_alpha == enabled:
+            return
+        self._sort_alpha = enabled
+        self.list_widget.setDragDropMode(
+            QAbstractItemView.NoDragDrop if enabled else QAbstractItemView.InternalMove
+        )
+        # Reorder the existing rows rather than rebuilding them: keeps the
+        # current and every selected row, and skips refresh()'s pixel/voxel
+        # counting, which is the same in either order.
+        widget = self.list_widget
+        current = widget.currentItem()
+        selected = widget.selectedItems()
+
+        def _key(item):
+            kind, index = item.data(Qt.UserRole)
+            is_roi = kind == "roi"                # the image row stays first
+            name = item.text().casefold() if enabled and is_roi else ""
+            return is_roi, name, index
+
+        was_updating = self._updating
+        self._updating = True
+        widget.setUpdatesEnabled(False)
+        widget.blockSignals(True)
+        try:
+            items = [widget.takeItem(0) for _ in range(widget.count())]
+            for item in sorted(items, key=_key):
+                widget.addItem(item)
+            for item in selected:
+                item.setSelected(True)
+            if current is not None:
+                widget.setCurrentItem(current, QItemSelectionModel.NoUpdate)
+        finally:
+            widget.blockSignals(False)
+            widget.setUpdatesEnabled(True)
+            self._updating = was_updating
+
+    def row_for_roi_index(self, roi_index):
+        """Return the list row showing ROI ``roi_index`` of the stack, or -1."""
+        for row in range(self.list_widget.count()):
+            data = self.list_widget.item(row).data(Qt.UserRole)
+            if data and data[0] == "roi" and data[1] == roi_index:
+                return row
+        return -1
+
+    def shown_rois(self):
+        """The listed ROIs in list order (A-Z when sorted, 3D-only in 3D mode)."""
+        rois = []
+        for row in range(self.list_widget.count()):
+            roi = self._roi_for_list_item(self.list_widget.item(row))
+            if roi is not None:
+                rois.append(roi)
+        return rois
+
+    def _selected_roi_indices_in_list_order(self):
+        """Stack indices of the selected ROI rows, top row first."""
+        indices = []
+        for row in range(self.list_widget.count()):
+            item = self.list_widget.item(row)
+            data = item.data(Qt.UserRole)
+            if item.isSelected() and data and data[0] == "roi":
+                indices.append(data[1])
+        return indices
+
+    def _roi_for_list_item(self, item):
+        """Return the ROI object a list row shows (None for the image row)."""
+        data = item.data(Qt.UserRole) if item is not None else None
+        if data and data[0] == "roi" and 0 <= data[1] < len(self._listed_rois):
+            return self._listed_rois[data[1]]
+        return None
+
+    def _row_for_roi(self, roi):
+        """Return the list row showing this ROI object, or -1."""
+        for row in range(self.list_widget.count()):
+            if self._roi_for_list_item(self.list_widget.item(row)) is roi:
+                return row
+        return -1
 
     def _update_nav_bar(self, px_counts=None):
         roi_layers = self.layer_stack.roi_layers
@@ -493,9 +629,10 @@ class LayerPanel(QWidget):
         self.nav_bar.set_segments(segments)
 
     def _on_nav_bar_clicked(self, roi_index):
-        # Select the clicked ROI (offset by 1 for image row)
-        row = roi_index + (1 if self.layer_stack.image_layer else 0)
-        self.list_widget.setCurrentRow(row)
+        # Select the clicked ROI's row (which may be anywhere when sorted A-Z)
+        row = self.row_for_roi_index(roi_index)
+        if row >= 0:
+            self.list_widget.setCurrentRow(row)
 
     def set_layer_stack(self, layer_stack):
         """Swap the LayerStack this panel displays (used by grid switching)."""
@@ -563,13 +700,11 @@ class LayerPanel(QWidget):
         primary_id = id(layers[0]) if layers else None
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
-            data = item.data(Qt.UserRole)
-            if data and data[0] == "roi":
-                roi = self.layer_stack.get_roi(data[1])
-                if roi is not None and id(roi) in layer_ids:
-                    item.setSelected(True)
-                    if id(roi) == primary_id:
-                        primary_item = item
+            roi = self._roi_for_list_item(item)
+            if roi is not None and id(roi) in layer_ids:
+                item.setSelected(True)
+                if id(roi) == primary_id:
+                    primary_item = item
         if primary_item is not None:
             self.list_widget.setCurrentItem(
                 primary_item, QItemSelectionModel.Current
@@ -746,6 +881,14 @@ class LayerPanel(QWidget):
         move_to_action = QAction("Move To Position...", self)
         move_to_action.triggered.connect(lambda: self._move_roi_to(data[1]))
         menu.addAction(move_to_action)
+
+        # Above / below / position mean stack order, which the A-Z list hides
+        # (the same reason drag-to-reorder is off while sorted).
+        if self._sort_alpha:
+            for act in (ins_above_blank, ins_above_roi, ins_above_png,
+                        ins_below_blank, ins_below_roi, ins_below_png,
+                        move_to_action):
+                act.setEnabled(False)
 
         menu.addSeparator()
 
@@ -938,7 +1081,9 @@ class LayerPanel(QWidget):
         self.visibility_changed.emit()
 
     def _merge_selected(self):
-        indices = self._get_selected_roi_indices()
+        # The top selected row is the one kept (A-Z when sorted), as it is
+        # in stack order.
+        indices = self._selected_roi_indices_in_list_order()
         if len(indices) < 2:
             QMessageBox.information(self, "Merge", "Select at least 2 ROIs to merge.")
             return
@@ -975,6 +1120,10 @@ class LayerPanel(QWidget):
         name = generate_unique_roi_name(base, self.layer_stack.roi_layers)
         roi = ROILayer(name, w, h, color)
         self.layer_stack.insert_roi(index, roi)
+        # Rebuild the rows now (as the file insert does): until then every
+        # row below the insert points one ROI too early.
+        self.refresh()
+        self.visibility_changed.emit()
 
     def _insert_roi_from_file(self, index, fmt):
         import os
@@ -1168,16 +1317,21 @@ class LayerPanel(QWidget):
         app = self.window()
         if not hasattr(app, 'canvas'):
             return
-        layers = self.layer_stack.roi_layers
-        if not layers:
+        # Step through the list as shown: stack order, A-Z when sorted, and
+        # only the listed (3D) ROIs while the 3D viewer is open.
+        rows = []
+        current = None
+        for row in range(self.list_widget.count()):
+            roi = self._roi_for_list_item(self.list_widget.item(row))
+            if roi is not None:
+                if roi is app.canvas._active_layer:
+                    current = len(rows)
+                rows.append((row, roi))
+        if not rows:
             return
-        cur = app.canvas._active_layer
-        if cur in layers:
-            idx = (layers.index(cur) + direction) % len(layers)
-        else:
-            idx = 0
-        app._on_layer_selected(layers[idx])
-        row = idx + (1 if self.layer_stack.image_layer else 0)
+        target = 0 if current is None else (current + direction) % len(rows)
+        row, roi = rows[target]
+        app._on_layer_selected(roi)
         self.list_widget.setCurrentRow(row)
 
     def _toggle_overlay(self):
