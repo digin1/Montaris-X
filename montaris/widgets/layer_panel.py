@@ -634,6 +634,22 @@ class LayerPanel(QWidget):
         if row >= 0:
             self.list_widget.setCurrentRow(row)
 
+    def update_image_row(self):
+        """Show the active image's name on the image row after the image was
+        swapped (another channel loaded or selected). Renames the row in
+        place, so the ROI rows, their order and the selection stay as they are.
+        In 2D, Convert to Labels acts on this image, so the row must name it
+        (in the 3D viewer it converts the volume being edited instead)."""
+        image_layer = self.layer_stack.image_layer
+        item = self.list_widget.item(0)
+        data = item.data(Qt.UserRole) if item is not None else None
+        if image_layer is not None and data and data[0] == "image":
+            self._updating = True
+            item.setText(image_layer.name)
+            self._updating = False
+        else:
+            self.refresh()
+
     def set_layer_stack(self, layer_stack):
         """Swap the LayerStack this panel displays (used by grid switching)."""
         self.layer_stack = layer_stack

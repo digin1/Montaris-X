@@ -54,6 +54,8 @@ Switch **Composite View** off to work on one channel at a time. The view shows t
 
 All images in the Montage list share one set of ROI layers: switching channel changes the image you draw on, not the ROIs. Zoom and pan stay as they are.
 
+The top row of the ROI Layers list names the channel selected in the Montage list; in the 2D view, right-click it > **Convert to Labels** converts that channel.
+
 In a [Grid Canvas](grid-canvas.md), each cell keeps its own channels, its Composite View setting and its ticked channels.
 
 ## Downsampling

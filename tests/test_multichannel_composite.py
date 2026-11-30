@@ -702,3 +702,14 @@ def test_full_redraw_stays_below_a_move_remainder(opened_two_channel):
     p.end()
     c = img.pixelColor(3, 3)
     assert (c.red(), c.green(), c.blue()) == (0, 0, 255)
+
+
+# ── Final-review fixes ─────────────────────────────────────────────────
+
+def test_image_row_names_the_channel_convert_to_labels_uses(opened_two_channel):
+    app = opened_two_channel                            # ch1 active after the open
+    row = app.layer_panel.list_widget.item(0)
+    assert row.text() == app.layer_stack.image_layer.name == "GIJ_two_ch1"
+    app._doc_combo.setCurrentIndex(0)
+    QApplication.processEvents()
+    assert app.layer_panel.list_widget.item(0).text() == "GIJ_two_ch0"

@@ -3119,6 +3119,7 @@ class MontarisApp(QMainWindow):
         if cur is not None:
             # Same dimensions — add to stack, keep ROIs
             self.layer_stack.image_layer = new_layer
+            self.layer_panel.update_image_row()
             self.canvas.refresh_image()
         else:
             # First image — set image, preserve any existing ROIs
@@ -4884,6 +4885,7 @@ class MontarisApp(QMainWindow):
         self._active_doc_index = index
         self._downsample_factor = doc.downsample_factor
         self.layer_stack.image_layer = doc.image_layer
+        self.layer_panel.update_image_row()
         # Restore adjustments before refresh so the image renders correctly
         self._set_live_adjustments(ImageAdjustments(**doc.adjustments))
         self.canvas.set_tint_color(doc.tint_color)
