@@ -262,7 +262,7 @@ This produces `.whl` and `.tar.gz` files in `dist/` for distribution.
 - **OS:** Windows 10+, macOS 11+, or Linux (X11/Wayland with EGL)
 - **RAM:** 4 GB minimum, 8 GB+ recommended for large images
 - **Dependencies** (installed automatically): PySide6, NumPy, SciPy, scikit-image, tifffile, Pillow, psutil, Numba, VisPy, PyOpenGL, QtAwesome
-- **3D view:** a graphics driver with OpenGL 3.0 or later
+- **3D view:** a graphics driver with OpenGL 2.1 or later
 
 ### Linux System Dependencies
 

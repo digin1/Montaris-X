@@ -1,22 +1,63 @@
+import functools
 import logging
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QTextEdit, QLineEdit, QLabel, QPushButton,
 )
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
+from shiboken6 import Shiboken
 from montaris import theme as _theme
 
 
+def _detach_console_handler(root, handler):
+    """Take ``handler`` off ``root`` by publishing a new handler list (under
+    logging's lock): a dispatch already looping over the old list, on this
+    thread or another, still reaches every other handler."""
+    with logging._lock:
+        if handler in root.handlers:
+            root.handlers = [h for h in root.handlers if h is not handler]
+
+
 class QtLogHandler(logging.Handler):
-    """Logging handler that writes to a QTextEdit."""
+    """Logging handler that writes to a QTextEdit. Meant for the root
+    logger: if the QTextEdit has been deleted, it detaches itself from the
+    root logger at the next record instead of raising."""
 
     def __init__(self, text_widget):
         super().__init__()
         self._widget = text_widget
 
+    def handleError(self, record):
+        try:
+            super().handleError(record)
+        except ValueError:
+            pass        # stderr closed: the report itself failed; keep logging going
+
     def emit(self, record):
-        msg = self.format(record)
-        self._widget.append(msg)
+        # A handler must not raise into the code that logged (logging's
+        # contract): handleError reports the problem instead.
+        if not Shiboken.isValid(self._widget):
+            # The text box is gone (its window was destroyed): stop
+            # listening rather than fail every later log call.
+            _detach_console_handler(logging.getLogger(), self)
+            return
+        try:
+            msg = self.format(record)
+        except Exception:
+            self.handleError(record)
+            return
+        try:
+            self._widget.append(msg)
+        except RuntimeError:
+            if Shiboken.isValid(self._widget):
+                # The text box still exists, so this is a real error:
+                # report it and keep listening.
+                self.handleError(record)
+            else:
+                # Deleted while the record was being formatted.
+                _detach_console_handler(logging.getLogger(), self)
+        except Exception:
+            self.handleError(record)
 
 
 class DebugConsole(QWidget):
@@ -56,7 +97,13 @@ class DebugConsole(QWidget):
         self._handler.setFormatter(logging.Formatter(
             '%(asctime)s %(levelname)s: %(message)s', datefmt='%H:%M:%S'
         ))
-        logging.getLogger().addHandler(self._handler)
+        root = logging.getLogger()
+        # Docked in the main window, the console gets no closeEvent of its
+        # own: drop the handler when it (or its text box) is destroyed.
+        detach = functools.partial(_detach_console_handler, root, self._handler)
+        self.destroyed.connect(detach)
+        self.log_output.destroyed.connect(detach)
+        root.addHandler(self._handler)
 
     def _on_eval(self):
         expr = self.eval_input.text().strip()
@@ -92,5 +139,5 @@ class DebugConsole(QWidget):
         self.eval_input.setStyleSheet(_styles["input"])
 
     def closeEvent(self, event):
-        logging.getLogger().removeHandler(self._handler)
+        _detach_console_handler(logging.getLogger(), self._handler)
         super().closeEvent(event)

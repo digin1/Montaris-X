@@ -174,7 +174,7 @@ class TestQtLogHandler:
         handler = QtLogHandler(widget)
         handler.setFormatter(logging.Formatter('%(message)s'))
         logger = logging.getLogger("test_debug_console_handler_isolated")
-        logger.propagate = False  # Prevent propagation to root (avoids dead widget handlers)
+        logger.propagate = False  # keep the test record out of root handlers (other consoles, pytest's capture)
         logger.addHandler(handler)
         logger.setLevel(logging.DEBUG)
 
@@ -184,3 +184,143 @@ class TestQtLogHandler:
         assert "handler test msg" in output
 
         logger.removeHandler(handler)
+
+
+class TestHandlerOutlivesConsole:
+    """Logging after a console's window was destroyed must not raise into the
+    code that logged (it failed four 3D tests on CI, where an earlier test's
+    app window had been deleted with its console still listening), and an
+    error in the handler must not unhook a console that is still alive."""
+
+    def test_a_deleted_console_stops_listening_and_others_still_log(self):
+        from shiboken6 import Shiboken
+        root = logging.getLogger()
+        console, survivor = DebugConsole(app=None), DebugConsole(app=None)
+        handler, survivor_handler = console._handler, survivor._handler
+        widget = console.log_output
+        try:
+            Shiboken.delete(console)                # as when its main window is deleted
+            assert not Shiboken.isValid(widget)
+            assert handler not in root.handlers     # detached on destruction, before any log
+            assert survivor_handler in root.handlers
+            logging.getLogger("montaris.test").warning("after the console is gone")
+            assert "after the console is gone" in survivor.log_output.toPlainText()
+        finally:
+            root.removeHandler(handler)
+            root.removeHandler(survivor_handler)
+            Shiboken.delete(survivor)
+
+    def test_a_dead_handler_detaches_without_losing_the_record(self):
+        """The next handler still gets the record the dead one dropped."""
+        from PySide6.QtWidgets import QTextEdit
+        from shiboken6 import Shiboken
+        root = logging.getLogger()
+        box = QTextEdit()
+        dead = QtLogHandler(box)
+        received = []
+
+        class _Recorder(logging.Handler):
+            def emit(self, record):
+                received.append(record.getMessage())
+
+        recorder = _Recorder()
+        root.addHandler(dead)
+        root.addHandler(recorder)
+        try:
+            Shiboken.delete(box)
+            root.warning("the box is gone")         # must not raise
+            assert dead not in root.handlers
+            assert received == ["the box is gone"]
+        finally:
+            root.removeHandler(dead)
+            root.removeHandler(recorder)
+
+    def test_a_formatting_error_is_reported_and_the_console_keeps_listening(self):
+        root = logging.getLogger()
+        console = DebugConsole(app=None)
+        handler = console._handler
+        try:
+            with patch.object(handler, "format", side_effect=RuntimeError("bad record")), \
+                 patch.object(handler, "handleError") as reported:
+                logging.getLogger("montaris.test").warning("first")
+            assert reported.call_count == 1
+            assert handler in root.handlers
+            logging.getLogger("montaris.test").warning("second")
+            assert "second" in console.log_output.toPlainText()
+        finally:
+            root.removeHandler(handler)
+
+    def test_deleting_only_the_text_box_detaches_the_handler(self):
+        from shiboken6 import Shiboken
+        root = logging.getLogger()
+        console = DebugConsole(app=None)
+        handler = console._handler
+        try:
+            Shiboken.delete(console.log_output)     # the console itself stays alive
+            assert Shiboken.isValid(console)
+            assert handler not in root.handlers     # detached before any record
+        finally:
+            root.removeHandler(handler)
+            Shiboken.delete(console)
+
+    def test_a_runtime_error_from_a_live_text_box_is_reported_not_detached(self):
+        from PySide6.QtWidgets import QTextEdit
+
+        class _FailingBox(QTextEdit):
+            def append(self, text):
+                raise RuntimeError("live box, bad call")
+
+        root = logging.getLogger()
+        box = _FailingBox()
+        handler = QtLogHandler(box)
+        root.addHandler(handler)
+        try:
+            with patch.object(handler, "handleError") as reported:
+                root.warning("box still alive")
+            assert reported.call_count == 1
+            assert handler in root.handlers
+        finally:
+            root.removeHandler(handler)
+
+    def test_a_dead_handler_is_not_formatted_and_detaches(self):
+        from PySide6.QtWidgets import QTextEdit
+        from shiboken6 import Shiboken
+        root = logging.getLogger()
+        box = QTextEdit()
+        dead = QtLogHandler(box)
+        root.addHandler(dead)
+        try:
+            Shiboken.delete(box)
+            with patch.object(dead, "format", side_effect=RuntimeError("never called")) as fmt:
+                root.warning("after the box is gone")
+            assert fmt.call_count == 0 and dead not in root.handlers
+        finally:
+            root.removeHandler(dead)
+
+    def test_a_failed_error_report_does_not_stop_the_other_handlers(self):
+        """stderr closed: reporting a formatting error fails too; the next
+        handler must still get the record and the console stays attached."""
+        import io
+        root = logging.getLogger()
+        console = DebugConsole(app=None)
+        handler = console._handler
+        received = []
+
+        class _Recorder(logging.Handler):
+            def emit(self, record):
+                received.append(record.getMessage())
+
+        recorder = _Recorder()
+        root.addHandler(recorder)
+        closed = io.StringIO()
+        closed.close()
+        try:
+            with patch.object(handler, "format", side_effect=RuntimeError("bad record")), \
+                 patch.object(logging, "raiseExceptions", True), \
+                 patch("sys.stderr", closed):
+                root.warning("still delivered")
+            assert received == ["still delivered"]
+            assert handler in root.handlers
+        finally:
+            root.removeHandler(recorder)
+            root.removeHandler(handler)
