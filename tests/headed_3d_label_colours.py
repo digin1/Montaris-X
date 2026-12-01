@@ -15,8 +15,13 @@ open or any ROI is drawn in another colour):
 
 N_ROIS defaults to 195 (the GQR183 file's count); try 1000 too. The render
 is saved as OUT_DIR/label_blocks.png (default: a new temporary folder).
-Qt settings go to a throwaway folder, so your own Montaris settings are
-not touched.
+The app's settings go to a throwaway file, so your own Montaris settings
+are not read or touched.
+
+Also run by .github/workflows/release.yml (job smoke-3d) on GitHub's
+Windows/macOS/Linux runners, which have no GPU (software OpenGL); that job
+passes N_ROIS and OUT_DIR (smoke/<N_ROIS>) and uploads that folder, so keep
+the two arguments in step with it.
 """
 
 from __future__ import annotations
@@ -27,7 +32,6 @@ import sys
 import tempfile
 import time
 
-os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="montaris-headed-conf-")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import numpy as np  # noqa: E402
@@ -54,8 +58,18 @@ def main():
     from PIL import Image
     from PySide6.QtWidgets import QApplication
     qa = QApplication.instance() or QApplication(sys.argv)
+    import montaris.app as montaris_app
     from montaris.app import MontarisApp
     from montaris.layers import ImageLayer, MontageDocument, VolumeROILayer
+    from PySide6.QtCore import QSettings
+
+    settings_file = os.path.join(tempfile.mkdtemp(prefix="montaris-headed-"), "settings.ini")
+
+    class _ScratchSettings(QSettings):
+        def __init__(self, *_args, **_kwargs):
+            super().__init__(settings_file, QSettings.IniFormat)
+
+    montaris_app.QSettings = _ScratchSettings          # this process only
     from vispy.util.quaternion import Quaternion
 
     grid = int(np.ceil(np.sqrt(n_rois)))
@@ -106,6 +120,12 @@ def main():
     pump(0.8)
 
     rgb = panel._canvas.render()[..., :3].astype(int)
+    try:
+        from vispy.gloo import gl
+        panel._canvas.set_current()
+        print(f"OpenGL: {gl.glGetParameter(gl.GL_RENDERER)} | {gl.glGetParameter(gl.GL_VERSION)}")
+    except Exception as exc:  # noqa: BLE001 -- informational only
+        print(f"OpenGL: unknown ({exc})")
     path = os.path.join(out_dir, "label_blocks.png")
     Image.fromarray(rgb.astype(np.uint8)).save(path)
     # The pixel at each ROI's centre, through the scene-to-canvas transform

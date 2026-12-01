@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - "v*"
+  # Run by hand to build the executables (and run the 3D smoke test) without
+  # releasing: signing and the GitHub release only run for a v* tag.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -61,10 +64,88 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/montaris-x*
 
+  smoke-3d:
+    # Renders the 3D view with each platform's own OpenGL and checks every
+    # ROI is drawn in its own colour (tests/headed_3d_label_colours.py).
+    # The runners have no GPU (Linux: Mesa under Xvfb; Windows: Qt's
+    # software OpenGL), so this proves the code on each platform's OpenGL
+    # stack, not on users' graphics cards. Informational: it never holds up
+    # a release.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libegl1 libgl1-mesa-dri libglx-mesa0 \
+            libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
+            libxcb-xinerama0 libdbus-1-3
+
+      - name: Install
+        run: |
+          pip install --upgrade pip
+          pip install -e .
+
+      - name: Use Qt's software OpenGL for Qt and vispy alike (Windows)
+        # Qt's own fallback loads opengl32sw.dll, but vispy and PyOpenGL load
+        # opengl32.dll: put the same Mesa DLL under that name next to
+        # python.exe (searched first), so both draw with one context.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $python = (Get-Command python.exe).Source
+          $qtDll = & $python -c "import importlib.util; from pathlib import Path; print(Path(importlib.util.find_spec('PySide6').origin).with_name('opengl32sw.dll'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pythonExe = & $python -c "import sys; print(sys._base_executable)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $glDll = Join-Path (Split-Path -Parent $pythonExe) 'opengl32.dll'
+          if (Test-Path -LiteralPath $glDll) { throw "An OpenGL DLL is already next to python.exe: $glDll" }
+          Copy-Item -LiteralPath $qtDll -Destination $glDll -ErrorAction Stop
+          "QT_OPENGL=software" >> $env:GITHUB_ENV
+          "QT_OPENGL_DLL=$glDll" >> $env:GITHUB_ENV
+
+      - name: 3D colour check (195 and 1000 ROIs)
+        shell: bash
+        run: |
+          status=0
+          for count in 195 1000; do
+            out_dir="smoke/$count"
+            mkdir -p "$out_dir"
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              xvfb-run -a -s "-screen 0 1600x1200x24" \
+                python tests/headed_3d_label_colours.py "$count" "$out_dir" || status=1
+            else
+              python tests/headed_3d_label_colours.py "$count" "$out_dir" || status=1
+            fi
+          done
+          exit "$status"
+
+      - name: Upload renders
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-3d-${{ matrix.os }}
+          path: smoke/
+
   sign-windows:
     needs: build
     runs-on: ubuntu-latest
-    if: vars.SIGNPATH_ORGANIZATION_ID != ''
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
 
     steps:
       - name: Download Windows artifact
@@ -93,7 +174,7 @@ jobs:
 
   release:
     needs: [build, sign-windows]
-    if: always() && needs.build.result == 'success'
+    if: always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success'
     runs-on: ubuntu-latest
 
     steps:
