@@ -103,8 +103,11 @@ def _entering_3d_suspends_and_leaving_restores(app, monkeypatch):
         def release_gl(self):
             pass
 
-        def set_active_volume_roi_id(self, _i):
+        def set_active_volume_roi_id(self, _i, doc=None):
             pass
+
+        def edit_doc_if_several(self):
+            return None
 
     monkeypatch.setattr(v3d, "VISPY_AVAILABLE", True)
     monkeypatch.setattr(v3d, "channels_from_documents", lambda _docs: [("ch0", object())])

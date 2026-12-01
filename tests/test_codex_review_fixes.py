@@ -342,7 +342,8 @@ def test_restore_session_rehydrates_per_doc_from_manifest(app, qapp, tmp_path):
 # ── Properties-panel opacity → 3D refresh ─────────────────────────────
 
 def test_opacity_change_refreshes_3d_overlay(app, qapp):
-    """Changing a VolumeROILayer's opacity should kick refresh_labels."""
+    """Changing a VolumeROILayer's opacity refreshes the 3D overlay's colours
+    (refresh_labels_meta_only: only labels_meta changed, no voxels)."""
     doc = _doc_with_labels()
     app.layer_stack.set_image(doc.image_layer)
     app._documents = [doc]
@@ -358,7 +359,7 @@ def test_opacity_change_refreshes_3d_overlay(app, qapp):
         app.properties_panel.set_layer(wrapper)
         app.properties_panel._on_opacity_changed(200)
         assert wrapper.opacity == 200
-        panel.refresh_labels.assert_called()
+        panel.refresh_labels_meta_only.assert_called()
     finally:
         app._view3d_panel = None
 

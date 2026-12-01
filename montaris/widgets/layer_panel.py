@@ -164,6 +164,9 @@ class ROINavBar(QWidget):
 # ---------------------------------------------------------------------------
 
 class LayerPanel(QWidget):
+    # 3D voxel counting (refresh) reads at most this many voxels at a time.
+    _CHUNK_VOXELS = 1 << 24
+
     selection_changed = Signal(object)
     visibility_changed = Signal()
     # One ROI's visibility tick box was toggled (the app redraws only it).
@@ -190,6 +193,8 @@ class LayerPanel(QWidget):
         # main app while the 3D viewer is open, so 2D-only ROIs don't clutter
         # the list (they can't be painted/erased in 3D anyway).
         self._mode_3d = False
+        # Document whose 3D ROIs the 3D view edits (None = not in 3D / one).
+        self._3d_edit_doc = None
         # When True the list shows ROIs A-Z by name. Display only: the
         # layer stack keeps its order (drawing order, exports, numbering).
         self._sort_alpha = False
@@ -390,10 +395,10 @@ class LayerPanel(QWidget):
         # volume mask allocation + scan, ~200 ms on a 350M-voxel
         # uint16 file). Calling them per-ROI in the per-ROI loop blows
         # up to ~40 s on the GQR183 file with 195 skeleton labels —
-        # the user-reported "open 3D viewer is slow" path. One
-        # ``np.bincount(labels_3d.ravel())`` pass gives counts for
-        # every label id at once. Computed lazily so 2D-only sessions
-        # pay nothing.
+        # the user-reported "open 3D viewer is slow" path. One pass over
+        # the labelled voxels, a chunk of ``_CHUNK_VOXELS`` at a time,
+        # gives counts for every label id at once. Computed lazily so
+        # 2D-only sessions pay nothing.
         #
         # Sparse uint32 guard: ``load_volume_labels`` preserves real
         # uint32 ids; a single stray voxel value of 2_000_000_000
@@ -412,8 +417,8 @@ class LayerPanel(QWidget):
                 if lab is None or lab.size == 0 or not doc.labels_meta:
                     bincount_for_doc[doc_key] = None
                 else:
-                    # ``np.bincount`` allocates ``(max(arr.max()+1,
-                    # minlength)) * 8 bytes``. uint8/uint16 are bounded
+                    # ``np.bincount`` allocates ``(arr.max()+1) * 8``
+                    # bytes. uint8/uint16 are bounded
                     # (max 256 / 65536 entries). For uint32 a stray id
                     # in the billions would OOM (16 GB int64); guard
                     # via the ACTUAL ``arr.max()`` (one O(n) scan)
@@ -424,29 +429,48 @@ class LayerPanel(QWidget):
                         lbl_max = int(lab.max())
                     else:
                         lbl_max = int(np.iinfo(lab.dtype).max)
-                    meta_max = max(int(k) for k in doc.labels_meta.keys())
-                    # ``np.bincount(arr, minlength=N)`` allocates
-                    # ``max(arr.max()+1, minlength) * 8 bytes``. Both
+                    meta_max = max(0, max(int(k) for k in doc.labels_meta.keys()))
+                    # The dense count array has one int64 per id up to
+                    # ``max(largest voxel id, largest meta id)``. Both
                     # bounds matter: a sparse bogus meta key (e.g.
-                    # imported sidecar with id 2_000_000_000) drives
-                    # ``minlength`` huge even when ``arr`` is dense.
+                    # imported sidecar with id 2_000_000_000) makes it
+                    # huge even when the voxels are dense.
                     bincount_bound = max(lbl_max, meta_max)
-                    if bincount_bound <= BINCOUNT_MAX:
-                        bincount_for_doc[doc_key] = np.bincount(
-                            lab.ravel(), minlength=meta_max + 1,
-                        )
-                    else:
-                        vals, counts = np.unique(lab, return_counts=True)
-                        bincount_for_doc[doc_key] = dict(
-                            zip(vals.tolist(), counts.tolist())
-                        )
+                    # Count the labelled voxels only, a chunk of at most
+                    # _CHUNK_VOXELS at a time: labels are usually sparse, so
+                    # this skips bincount's int64 copy of the whole volume
+                    # (3.5 GB, ~2-6 s on a 446M-voxel stack), and a dense
+                    # stack's temporaries stay chunk-sized. Id 0's count
+                    # (an imported sidecar may list it) is what is left.
+                    dense = bincount_bound <= BINCOUNT_MAX
+                    totals = (np.zeros(meta_max + 1, dtype=np.int64) if dense else {})
+                    background = lab.size
+                    with np.nditer(lab, flags=['external_loop', 'buffered'],
+                                   order='K', buffersize=self._CHUNK_VOXELS) as chunks:
+                        for chunk in chunks:
+                            labelled = chunk[chunk != 0]
+                            if not labelled.size:
+                                continue
+                            background -= labelled.size
+                            if dense:
+                                part = np.bincount(labelled)
+                                if part.size > totals.size:
+                                    totals = np.concatenate(
+                                        [totals, np.zeros(part.size - totals.size, np.int64)])
+                                totals[:part.size] += part
+                            else:
+                                ids, sizes = np.unique(labelled, return_counts=True)
+                                for lid_, n_ in zip(ids.tolist(), sizes.tolist()):
+                                    totals[lid_] = totals.get(lid_, 0) + n_
+                    totals[0] = background
+                    bincount_for_doc[doc_key] = totals
             counts = bincount_for_doc[doc_key]
             if counts is None:
                 return 0
             lid = roi.label_id
             if isinstance(counts, dict):
                 return int(counts.get(lid, 0))
-            return int(counts[lid]) if lid < counts.size else 0
+            return int(counts[lid]) if 0 <= lid < counts.size else 0
 
         # (name, position, item) per listed ROI in stack order; added to the
         # list afterwards, A-Z when sorting. The "(n)" number is the ROI's
@@ -465,6 +489,9 @@ class LayerPanel(QWidget):
                 item.setData(Qt.UserRole, ("roi", i))
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEditable)
                 item.setCheckState(Qt.Checked if roi.visible else Qt.Unchecked)
+                if self._3d_edit_doc is not None and roi._doc is not self._3d_edit_doc:
+                    item.setForeground(QColor(136, 136, 136))
+                    item.setToolTip("On another channel: the 3D view does not show or edit it")
                 entries.append((roi.name, display_idx, item))
                 continue
             bbox = roi.get_bbox()
@@ -661,16 +688,22 @@ class LayerPanel(QWidget):
         self._updating = False
         self.refresh()
 
-    def set_3d_mode(self, enabled):
+    def set_3d_mode(self, enabled, *, edit_doc=None):
         """Filter list to VolumeROILayers only while the 3D viewer is open.
 
+        ``edit_doc``: with several z-stack channels, the document whose 3D
+        ROIs the 3D view shows and edits; other documents' 3D ROIs are
+        greyed. Cleared when leaving 3D. One list rebuild either way.
         Called from MontarisApp on 3D-view enter/exit. Idempotent — safe to
         call with the current state.
         """
         enabled = bool(enabled)
-        if self._mode_3d == enabled:
+        if not enabled:
+            edit_doc = None
+        if self._mode_3d == enabled and self._3d_edit_doc is edit_doc:
             return
         self._mode_3d = enabled
+        self._3d_edit_doc = edit_doc
         self.refresh()
 
     def set_selection_model(self, model):

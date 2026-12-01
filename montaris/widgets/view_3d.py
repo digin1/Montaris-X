@@ -19,12 +19,14 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics, QKeySequence, QShortcut, QColor
+from html import escape as _html_escape
 
 
 VISPY_AVAILABLE = True
 try:
     from vispy import scene
     from vispy.color import Colormap
+    from vispy.color.colormap import BaseColormap as _BaseColormap
     from vispy.scene.cameras.perspective import PerspectiveCamera as _PerspectiveCamera
 
     class PanArcballCamera(scene.cameras.ArcballCamera):
@@ -435,12 +437,9 @@ def _max_pool_labels(labels, block, id_map=None, out=None):
 
     ``id_map`` (optional) is a 1-D lookup array indexed by label id. When
     given, each sub-view is remapped through it before being folded into
-    the block max. This is how partial visibility is handled: invisible
-    labels map to 0 so max-pool won't pick them over a visible but
-    smaller-id neighbour. Without this remap, a block containing ROI 3
-    (visible) and ROI 150 (hidden) pools to 150; the cmap gives alpha=0
-    to 150; ROI 3's voxels in that block disappear — the "skeleton" you
-    see when only some ROIs are toggled on.
+    the block max (the labels overlay passes its raw-id -> palette-slot
+    LUT). Hidden ROIs keep their slots (transparent in the colour table),
+    so where a block holds a hidden and a visible ROI the larger slot wins.
 
     Output shape matches ``ceil(S/f)`` per axis — the same shape the
     intensity pipeline's stride produces via ``_fit_to_gpu`` — so the
@@ -465,9 +464,8 @@ def _max_pool_labels(labels, block, id_map=None, out=None):
             extended[:id_map.size] = id_map
             id_map = extended
     if no_pool:
-        # No spatial reduction — just remap ids. The cmap already handles
-        # alpha=0 for invisible labels, so callers usually skip the id_map
-        # here, but support it for parity with the pooled path.
+        # No spatial reduction — just remap ids (the overlay's no-pool path
+        # does this to share the short-LUT extension above).
         return id_map[labels]
     Z, Y, X = labels.shape
     oz = (Z + dz - 1) // dz
@@ -507,6 +505,270 @@ def _max_pool_labels(labels, block, id_map=None, out=None):
                 np.maximum(out[:nz, :ny, :nx], sub,
                            out=out[:nz, :ny, :nx])
     return out
+
+
+def _true_bbox(mask):
+    """(z0, z1, y0, y1, x0, x1) of the True voxels of a 3D bool array, or None."""
+    zs = np.flatnonzero(mask.any(axis=(1, 2)))
+    if zs.size == 0:
+        return None
+    z0, z1 = int(zs[0]), int(zs[-1]) + 1
+    sub = mask[z0:z1]
+    ys = np.flatnonzero(sub.any(axis=(0, 2)))
+    xs = np.flatnonzero(sub.any(axis=(0, 1)))
+    return (z0, z1, int(ys[0]), int(ys[-1]) + 1, int(xs[0]), int(xs[-1]) + 1)
+
+
+def _fill_component(labels, old_label, seed):
+    """The 6-connected component of ``old_label`` voxels containing ``seed``.
+
+    Returns ``(bbox, mask_crop)`` -- the component's tight bbox
+    (z0, z1, y0, y1, x0, x1) and its mask cropped to that bbox -- or None
+    when the component is half the volume or more (Fill refuses that).
+    Same result as labelling the whole volume, but worked out from a box
+    around the labels instead of the whole volume:
+
+    * a labelled id: its component lies inside that id's own bbox;
+    * background enclosed by labels (a hole): inside the bbox of all
+      labelled voxels, grown by one voxel;
+    * background reaching outside that box: the box's faces inside the
+      volume are all background (it has a one-voxel margin), so the
+      component is its part in the box plus the pieces of the box's
+      complement it touches -- worked out from the box alone, and refused
+      at once when those pieces reach half the volume.
+    Only a seed outside the box whose piece is under half the volume falls
+    back to labelling the whole volume.
+    """
+    from scipy.ndimage import label as cc_label
+    shape = labels.shape
+    total = labels.size
+    half = 0.5 * total
+    same = labels == old_label
+
+    def finish(box, comp_mask):
+        """Tight bbox + crop of ``comp_mask`` (a bool array over ``box``)."""
+        if comp_mask.sum() >= half:
+            return None
+        t = _true_bbox(comp_mask)
+        bz0, by0, bx0 = box[0], box[2], box[4]
+        bbox = (bz0 + t[0], bz0 + t[1], by0 + t[2], by0 + t[3], bx0 + t[4], bx0 + t[5])
+        return bbox, np.ascontiguousarray(comp_mask[t[0]:t[1], t[2]:t[3], t[4]:t[5]])
+
+    def component_in(box, small=False):
+        z0, z1, y0, y1, x0, x1 = box
+        crop = same[z0:z1, y0:y1, x0:x1]
+        local = (seed[0] - z0, seed[1] - y0, seed[2] - x0)
+        if small:
+            # One region of a labelled id: a flood from the seed visits only
+            # that region (napari's fill does the same) -- far quicker than
+            # labelling every region. (For a huge background region it is
+            # several times slower than labelling, so not used there.)
+            from skimage.segmentation import flood
+            return flood(crop, local, connectivity=1)
+        comps, _ = cc_label(crop)
+        return comps == comps[local]
+
+    def whole_volume():
+        return finish((0, shape[0], 0, shape[1], 0, shape[2]),
+                      component_in((0, shape[0], 0, shape[1], 0, shape[2])))
+
+    if old_label != 0:
+        own = _true_bbox(same)            # the seed is in it, so not None
+        return finish(own, component_in(own, small=True))
+
+    labelled = _true_bbox(~same)
+    if labelled is None:
+        return None                       # all background: the whole volume
+    lo = [max(0, labelled[2 * a] - 1) for a in range(3)]
+    hi = [min(shape[a], labelled[2 * a + 1] + 1) for a in range(3)]
+    box = (lo[0], hi[0], lo[1], hi[1], lo[2], hi[2])
+    box_size = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])
+    full = [lo[a] == 0 and hi[a] == shape[a] for a in range(3)]
+
+    def piece_sizes():
+        """Sizes of the connected pieces of the box's complement, keyed by
+        the box faces that touch them. With the box spanning the whole
+        volume along two axes, the complement is two slabs along the
+        third; otherwise it is one connected piece."""
+        if sum(full) == 2:
+            a = full.index(False)
+            area = total // shape[a]
+            return {(a, 0): lo[a] * area, (a, 1): (shape[a] - hi[a]) * area}
+        rest = total - box_size
+        return {(a, side): rest for a in range(3) for side in (0, 1)}
+
+    inside = all(lo[a] <= seed[a] < hi[a] for a in range(3))
+    if not inside:
+        # In the complement: the component holds the seed's piece of it.
+        pieces = piece_sizes()
+        if sum(full) == 2:
+            a = full.index(False)
+            piece = pieces[(a, 0)] if seed[a] < lo[a] else pieces[(a, 1)]
+        else:
+            piece = total - box_size
+        return None if piece >= half else whole_volume()
+
+    comp = component_in(box)
+    touched = set()
+    for a in range(3):
+        for side, edge in ((0, lo[a]), (1, hi[a])):
+            if (edge == 0 and side == 0) or (edge == shape[a] and side == 1):
+                continue                  # this face is the volume's own boundary
+            face = [slice(None)] * 3
+            face[a] = 0 if side == 0 else -1
+            if comp[tuple(face)].any():
+                touched.add((a, side))
+    if not touched:
+        return finish(box, comp)          # enclosed: the whole component is here
+    pieces = piece_sizes()
+    split = sum(full) == 2
+    if split:
+        reach = sum(pieces[f] for f in touched)
+    else:
+        reach = total - box_size
+    if comp.sum() + reach >= half:
+        return None
+    # Each touched face borders the complement and is all background (and
+    # connected), so the component holds the whole face and the outside
+    # piece beyond it.
+    if split:
+        a = full.index(False)
+        before = lo[a] if (a, 0) in touched else 0
+        after = shape[a] - hi[a] if (a, 1) in touched else 0
+        pads = [(0, 0)] * 3
+        pads[a] = (before, after)
+        grown = list(box)
+        grown[2 * a] -= before
+        grown[2 * a + 1] += after
+        return finish(tuple(grown), np.pad(comp, pads, constant_values=True))
+    # One connected outside piece, touching every inner face of the box.
+    merged = np.ones(shape, dtype=bool)
+    merged[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = comp
+    return finish((0, shape[0], 0, shape[1], 0, shape[2]), merged)
+
+
+def _labels_all_hidden(labels_meta):
+    """True when every ROI in ``labels_meta`` is hidden or at opacity 0:
+    the overlay draws nothing and the rebuild uploads nothing."""
+    return all(not m.get('visible', True) or int(m.get('opacity', 128)) <= 0
+               for m in labels_meta.values())
+
+
+# Most colour slots (background included) the labels overlay is sure to draw
+# in their own colour: up to here each voxel's slot is stored as an exact
+# 16-bit integer and scaled on the GPU. Past it the slots go up as uint32,
+# scaled to 0..1 on the CPU into a texture whose precision the driver picks
+# (it may keep only 8 or 16 bits), so neighbouring slots can merge.
+_LABELS_EXACT_SLOTS = 1 << 16
+
+
+# First half-width of the Wand's search box (voxels); doubled until the
+# region fits. Module-level so tests can shrink it.
+_WAND_START_RADIUS = 48
+
+
+def _wand_region(vol, seed, tol):
+    """The Wand's region: voxels at least as bright as ``vol[seed] - tol``,
+    connected to ``seed`` (scikit-image's default connectivity for 3D:
+    faces, edges and corners).
+
+    Returns ``(box, mask)``: a box (z0, z1, y0, y1, x0, x1) and the region as
+    a mask over it. Grown from a small box around the seed, doubled while the
+    region reaches the box's inner faces, so a small region is found without
+    touching the whole volume -- same result as flooding the whole volume.
+    """
+    from skimage.segmentation import flood
+    shape = vol.shape
+    floor = int(vol[seed]) - int(tol)
+    r = _WAND_START_RADIUS
+    while True:
+        lo = [max(0, seed[a] - r) for a in range(3)]
+        hi = [min(shape[a], seed[a] + r + 1) for a in range(3)]
+        sub = vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+        local = tuple(seed[a] - lo[a] for a in range(3))
+        region = flood(sub >= floor, local)
+        whole = all(lo[a] == 0 and hi[a] == shape[a] for a in range(3))
+        reaches_out = False
+        for a in range(3):
+            for side, edge, limit in ((0, lo[a], 0), (-1, hi[a], shape[a])):
+                if edge == limit:
+                    continue              # the volume's own boundary
+                face = [slice(None)] * 3
+                face[a] = side
+                if region[tuple(face)].any():
+                    reaches_out = True
+        if whole or not reaches_out:
+            return (lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]), region
+        r *= 2
+
+
+def _labels_clim(palette_size):
+    """Colour limits of the labels overlay for a dense palette of
+    ``palette_size`` ROIs (slots 1..palette_size, 0 = background).
+
+    The labels colormap (``_labels_colormap``) has palette_size + 1 equal
+    entries over [0, 1]; mapping [-0.5, palette_size + 0.5] onto it puts slot
+    ``s`` in the middle of entry ``s``. With (0, palette_size), slot ``s``
+    sat on its entry's lower edge, and rounding drew some ROIs in a
+    neighbour's colour (34 of 195 on GQR183 with vispy's step Colormap).
+    """
+    return (-0.5, float(palette_size) + 0.5)
+
+
+def _labels_colormap(colors):
+    """Colormap for the labels overlay: one lookup texel per palette slot.
+
+    ``colors[s]`` is slot ``s``'s RGBA (slot 0 = background). The shader
+    reads texel ``floor(t * len(colors))`` exactly; with ``_labels_clim``
+    slot ``s`` arrives as ``t = (s + 0.5) / len(colors)``, half a slot from
+    either edge. vispy's own Colormap resamples to a fixed 1024-colour
+    texture, which can't keep each slot apart once the palette passes a few
+    hundred ROIs (745 of 1000 drew a neighbour's colour). The lookup has no
+    slot limit of its own (the table widens towards a square); where colours
+    stop being exact is set by the voxel texture, see ``_LABELS_EXACT_SLOTS``.
+    """
+    return _LabelsColormap(np.asarray(colors, dtype=np.float32))
+
+
+if VISPY_AVAILABLE:
+    class _LabelsColormap(_BaseColormap):
+        _WIDTH = 256     # texels per row (fewer for a smaller palette): 65536 slots fit in 256 x 256
+
+        def __init__(self, colors):
+            from math import isqrt
+            n = len(colors)
+            # 256 columns, widening towards a square past 65536 slots so
+            # neither side outgrows the GPU's texture limit.
+            width = min(n, max(self._WIDTH, isqrt(n - 1) + 1))
+            height = (n + width - 1) // width
+            table = np.zeros((height, width, 4), dtype=np.float32)
+            table.reshape(-1, 4)[:n] = colors
+            self.texture_map_data = table
+            self.glsl_map = f"""
+            uniform sampler2D texture2D_LUT;
+            vec4 colormap(float t) {{
+                float slot = clamp(floor(t * {float(n)}), 0.0, {float(n - 1)});
+                // Half a slot of slack: a compiler may divide by multiplying
+                // with a rounded reciprocal, which can land just under a row.
+                float row = floor((slot + 0.5) / {float(width)});
+                float col = slot - row * {float(width)};
+                float x = (col + 0.5) / {float(width)};
+                float y = (row + 0.5) / {float(height)};
+                return texture2D(texture2D_LUT, vec2(x, y));
+            }}
+            """
+            super().__init__(colors)
+
+        def map(self, item):
+            rgba = self.colors.rgba
+            t = np.nan_to_num(np.asarray(item, dtype=np.float64)).ravel()
+            slot = np.clip(np.floor(t * len(rgba)), 0, len(rgba) - 1).astype(np.intp)
+            return rgba[slot]
+
+        def texture_lut(self):
+            from vispy import gloo
+            return gloo.Texture2D(self.texture_map_data, interpolation='nearest',
+                                  wrapping='clamp_to_edge')
 
 
 def _fit_to_gpu(volume, max_dim=_MAX_3D_DIM_FALLBACK):
@@ -601,9 +863,9 @@ class View3DPanel(QWidget):
         # Dense-palette LUT cached after each upload so ``_on_drag_refresh_tick``
         # can remap raw ``labels_3d`` voxels into palette slots before its
         # sub-region texture upload. The texture stores slots, NOT raw ids,
-        # so writing a raw value (5, 663, …) into it would sample a wrong
-        # cmap entry and bypass the slot-0 visibility filter — exactly the
-        # bug the dense-palette fix removed from the full-rebuild path.
+        # so writing a raw value (5, 663, …) into it would draw another
+        # ROI's colour (or none) — exactly the bug the dense-palette fix
+        # removed from the full-rebuild path.
         self._labels_texture_lut = None
         self._labels_palette_size = 0
         # Snapshot of ``labels_meta`` keys at the last successful upload.
@@ -668,6 +930,15 @@ class View3DPanel(QWidget):
         # extend that ROI instead of allocating a new one. MontarisApp pushes
         # this from the LayerPanel's selection_changed signal.
         self._active_volume_roi_id = None
+        # Document the selected 3D ROI belongs to (None = unknown). The 3D
+        # view shows and edits only ``_primary_doc``'s labels.
+        self._active_volume_roi_doc = None
+        # The first volume build turns the camera to look straight down
+        # (matching the 2D view); later rebuilds keep the user's angle.
+        self._camera_oriented = False
+        self._palette_limit_noted = False
+        self._palette_toast_pending = None
+        self._palette_toast_timer = None
         self._drag_extends_existing = False
         self._canvas = None
         self._view = None
@@ -749,6 +1020,7 @@ class View3DPanel(QWidget):
         controls.addWidget(self._sep())
 
         reset_btn = QPushButton("Reset view")
+        reset_btn.setToolTip("Look straight down and fit the volume to the view (R)")
         reset_btn.clicked.connect(self._reset_view)
         controls.addWidget(reset_btn)
 
@@ -864,6 +1136,20 @@ class View3DPanel(QWidget):
             # button-row swap stays a drop-in replacement.
             self._tool_combo = _ToolComboShim(self)
 
+            # With several z-stack channels, say up front whose 3D ROIs the
+            # tools edit (the others are refused when clicked).
+            primary_name = getattr(self._primary_doc, 'name', '')
+            self._edit_target_label = QLabel()
+            self._edit_target_label.setTextFormat(Qt.PlainText)
+            self._edit_target_label.setText("Editing: " + QFontMetrics(
+                self._edit_target_label.font()).elidedText(primary_name, Qt.ElideMiddle, 160))
+            self._edit_target_label.setToolTip(
+                '<p style="white-space: pre-wrap">'
+                f"Editing: {_html_escape(primary_name)}<br>"
+                "Paint, Fill and Wand edit this channel's 3D ROIs only.</p>")
+            self._edit_target_label.setVisible(self.edit_doc_if_several() is not None)
+            tool_row.addWidget(self._edit_target_label)
+
             tool_row.addWidget(self._sep())
 
             # Wand group — Channel + Tolerance. Disabled unless Wand is active.
@@ -918,7 +1204,7 @@ class View3DPanel(QWidget):
             cam_row.setSpacing(6)
             cam_row.addWidget(QLabel("Camera:"))
             self._cam_reset_btn = QPushButton("Reset View")
-            self._cam_reset_btn.setToolTip("Fit the volume to the view (R)")
+            self._cam_reset_btn.setToolTip("Look straight down and fit the volume to the view (R)")
             self._cam_reset_btn.clicked.connect(self._reset_view)
             cam_row.addWidget(self._cam_reset_btn)
             self._cam_zoom_in_btn = QPushButton("Zoom +")
@@ -1250,10 +1536,7 @@ class View3DPanel(QWidget):
                       or int(meta.get('opacity', 128)) <= 0)
             base_alpha = 0.0 if hidden else meta.get('opacity', 128) / 255.0
             cmap_colors[slot] = (r, g, b, base_alpha * self._labels_opacity)
-        controls = np.linspace(0.0, 1.0, palette_size + 2, dtype=np.float32)
-        self._labels_volume.cmap = Colormap(
-            colors=cmap_colors, controls=controls, interpolation='zero',
-        )
+        self._labels_volume.cmap = _labels_colormap(cmap_colors)
         # Restore the global "labels visible" flag — the all-hidden
         # short-circuit in ``_do_rebuild_labels_overlay`` sets
         # ``volume.visible = False`` to skip rendering when every meta
@@ -1264,9 +1547,11 @@ class View3DPanel(QWidget):
         self._labels_volume.update()
 
     def refresh_labels(self):
-        """Public hook used by paint/fill/wand/erase tools after they
-        mutate ``labels_3d``. Always issues a full rebuild — voxel
-        values changed, the GPU texture must be re-uploaded.
+        """Full rebuild of the labels overlay after ``labels_3d`` voxels
+        changed. Edits to an existing id (paint/erase strokes, Fill into a
+        selected ROI, Wand) use the partial upload in
+        ``_on_drag_refresh_tick`` instead; a new id (Fill without a
+        selection) needs this rebuild for its palette slot.
         """
         self._rebuild_labels_overlay()
 
@@ -1328,6 +1613,10 @@ class View3DPanel(QWidget):
             return
         if self._primary_doc is None or not self._volumes:
             return
+        if self._tool_mode in ('fill', 'wand', 'paint'):
+            self._drop_deleted_roi_target()
+            if self._refuse_roi_of_another_document():
+                return
         if self._tool_mode == 'fill':
             seed = self._ray_pick_seed(event.pos)
             if seed is None:
@@ -1534,14 +1823,56 @@ class View3DPanel(QWidget):
                 return roi
         return None
 
-    def set_active_volume_roi_id(self, lid):
+    def set_active_volume_roi_id(self, lid, doc=None):
         """Tell the panel which 3D ROI id a subsequent paint stroke should
         extend. ``None`` clears it so the next stroke allocates a new id.
+
+        ``doc`` is the document that ROI belongs to. Paint, Fill and Wand
+        refuse an ROI of another document than ``_primary_doc`` (the one this
+        view shows and edits): ids are per document, so its id would extend
+        a different ROI here.
         """
         self._active_volume_roi_id = int(lid) if lid else None
+        self._active_volume_roi_doc = doc if lid else None
+
+    def edit_doc_if_several(self):
+        """The document whose 3D ROIs this view shows and edits, when several
+        z-stack documents are loaded (None with one). The ROI list greys the
+        other documents' 3D ROIs."""
+        volume_docs = [d for d in self._documents
+                       if getattr(d, 'volume_data', None) is not None]
+        return self._primary_doc if len(volume_docs) > 1 else None
+
+    def _drop_deleted_roi_target(self):
+        """Forget the selected 3D ROI if it is no longer in the layer list
+        (deleted since it was selected), so Paint asks for a selection
+        instead of acting on a stale id."""
+        doc, lid = self._active_volume_roi_doc, self._active_volume_roi_id
+        if lid is None or doc is None or self._layer_stack() is None:
+            return
+        if self._find_wrapper_for(doc, lid) is None:
+            self._active_volume_roi_id = None
+            self._active_volume_roi_doc = None
+
+    def _refuse_roi_of_another_document(self):
+        """Paint/Fill/Wand guard: True (after telling the user) when the
+        selected 3D ROI belongs to a document this view does not edit."""
+        doc = self._active_volume_roi_doc
+        if (self._active_volume_roi_id is None or doc is None
+                or self._primary_doc is None or doc is self._primary_doc):
+            return False
+        QMessageBox.information(
+            self, "3D ROI on another channel",
+            f"The selected 3D ROI belongs to '{getattr(doc, 'name', 'another channel')}', "
+            f"but the 3D view shows and edits the 3D ROIs of "
+            f"'{getattr(self._primary_doc, 'name', 'the first channel')}' only.\n\n"
+            "Select one of its 3D ROIs (or add one with '+') and try again.",
+        )
+        return True
 
     def _on_drag_refresh_tick(self):
-        """Coalesced overlay repaint while a stroke is in progress.
+        """Upload the dirty box of an edit (a paint/erase stroke tick, or
+        one Fill/Wand click) to the overlay texture.
 
         Does a sub-region texture upload when possible (existing labels
         visual + no downsample) instead of rebuilding the Volume visual
@@ -1554,6 +1885,11 @@ class View3DPanel(QWidget):
         bbox = self._dirty_bbox
         self._dirty_bbox = None
         doc = self._primary_doc
+        if doc is not None and doc.labels_meta and _labels_all_hidden(doc.labels_meta):
+            # Every ROI hidden: nothing to upload. The rebuild's all-hidden
+            # branch makes the next show re-upload the current voxels.
+            self._rebuild_labels_overlay()
+            return
         labels = doc.labels_3d if doc is not None else None
         tex_lut = self._labels_texture_lut
         # Fast path: live visual, cached LUT, no downsample, bbox
@@ -1562,7 +1898,7 @@ class View3DPanel(QWidget):
         # palette slots — raw ``labels`` values must be remapped through
         # ``tex_lut`` before upload (mirrors the dense-palette upload
         # in ``_do_rebuild_labels_overlay``); writing raw ids would
-        # sample wrong cmap entries with ``clim=(0, palette_size)``.
+        # sample wrong cmap entries with the palette's ``clim``.
         if (self._labels_volume is not None
                 and labels is not None
                 and tex_lut is not None
@@ -1785,36 +2121,38 @@ class View3DPanel(QWidget):
         if old_label == new_label:
             return
 
-        # Connected component of `old_label` containing the seed. scipy's
-        # default structure is 6-connectivity on 3D — same as napari.
-        from scipy.ndimage import label as cc_label
-        matches = (doc.labels_3d == old_label)
-        components, _ = cc_label(matches)
-        comp_id = int(components[tuple(seed_zyx)])
-        if comp_id == 0:
-            return  # impossible — seed matches by construction
-        mask = (components == comp_id)
-
-        # Runaway guard for the "fill the background by accident" footgun:
-        # if the connected component is half the volume, it's almost
-        # certainly background. Refuse and roll back an unused reservation.
-        frac = mask.sum() / mask.size
-        if frac >= 0.5:
+        # Connected component of `old_label` containing the seed (scipy's
+        # default 6-connectivity on 3D, as napari), worked out from a box
+        # around the labels rather than by labelling the whole volume.
+        found = _fill_component(doc.labels_3d, old_label, tuple(seed_zyx))
+        if found is None:
+            # Runaway guard for the "fill the background by accident"
+            # footgun: a region of half the volume or more is almost
+            # certainly background. Refuse and roll back an unused
+            # reservation.
             QMessageBox.warning(
                 self, "Fill aborted",
-                f"Connected region covers {frac*100:.0f}% of the volume — "
-                f"probably seeded on background. Refusing.",
+                "The connected region covers half the volume or more — "
+                "probably seeded on background. Refusing.",
             )
             if not extends_existing:
                 doc.release_label_id(new_label)
             return
+        bbox, mask_crop = found
+        z0, z1, y0, y1, x0, x1 = bbox
 
         if new_label > np.iinfo(doc.labels_3d.dtype).max:
             doc.promote_labels_dtype(np.uint16)
-        doc.labels_3d[mask] = new_label
+        doc.labels_3d[z0:z1, y0:y1, x0:x1][mask_crop] = new_label
 
-        self.refresh_labels()
-        if not extends_existing:
+        if extends_existing:
+            # Existing id: re-upload just the filled box (falls back to a
+            # full rebuild when the overlay is downsampled).
+            self._dirty_bbox = bbox
+            self._drag_dirty = True
+            self._on_drag_refresh_tick()
+        else:
+            self.refresh_labels()   # a new id needs a palette slot
             self.label_added.emit(doc, new_label)
 
         # Compact undo entry for the fill: bit-packed component mask + two
@@ -1825,14 +2163,6 @@ class View3DPanel(QWidget):
             AddVolumeROIUndoCommand,
         )
         from montaris.core.multi_undo import CompoundUndoCommand
-        zs, ys, xs = np.where(mask)
-        if zs.size == 0:
-            return
-        bbox = (int(zs.min()), int(zs.max()) + 1,
-                int(ys.min()), int(ys.max()) + 1,
-                int(xs.min()), int(xs.max()) + 1)
-        z0, z1, y0, y1, x0, x1 = bbox
-        mask_crop = mask[z0:z1, y0:y1, x0:x1]
         fill_cmd = VolumeFillUndoCommand(doc, bbox, mask_crop, old_label, new_label)
         if extends_existing:
             self.undo_pushed.emit(fill_cmd)
@@ -1885,26 +2215,21 @@ class View3DPanel(QWidget):
         if vol is None or vol.shape != doc.labels_3d.shape:
             return
 
-        from skimage.segmentation import flood
         tol = max(0, int(self._fill_tolerance))
         seed_tuple = tuple(int(v) for v in seed_zyx)
-        seed_val = int(vol[seed_tuple])
-        # Clip values above seed down to seed — this turns skimage's
-        # symmetric |val - seed| <= tol into a one-sided "val >= seed - tol"
-        # without allocating a full uint16 copy of the volume.
-        clipped = np.minimum(vol, seed_val)
         try:
-            mask = flood(clipped, seed_tuple, tolerance=tol)
+            box, mask = _wand_region(vol, seed_tuple, tol)
         except Exception:
             return
+        z0, z1, y0, y1, x0, x1 = box
 
         # Don't clobber other ROIs — wand only claims background voxels.
-        mask &= (doc.labels_3d == 0)
+        mask &= (doc.labels_3d[z0:z1, y0:y1, x0:x1] == 0)
 
         vox = int(mask.sum())
         if vox == 0:
             return
-        frac = vox / mask.size
+        frac = vox / doc.labels_3d.size
         if frac >= 0.5:
             QMessageBox.warning(
                 self, "Wand aborted",
@@ -1916,33 +2241,38 @@ class View3DPanel(QWidget):
 
         if new_label > np.iinfo(doc.labels_3d.dtype).max:
             doc.promote_labels_dtype(np.uint16)
-        doc.labels_3d[mask] = new_label
-        self.refresh_labels()
+        # Tight bbox of the claimed voxels (within the search box).
+        t = _true_bbox(mask)
+        bbox = (z0 + t[0], z0 + t[1], y0 + t[2], y0 + t[3], x0 + t[4], x0 + t[5])
+        mask_crop = np.ascontiguousarray(mask[t[0]:t[1], t[2]:t[3], t[4]:t[5]])
+        doc.labels_3d[bbox[0]:bbox[1], bbox[2]:bbox[3], bbox[4]:bbox[5]][mask_crop] = new_label
+        # The id exists (Wand needs a selected 3D ROI): re-upload just this
+        # box (falls back to a full rebuild when the overlay is downsampled).
+        self._dirty_bbox = bbox
+        self._drag_dirty = True
+        self._on_drag_refresh_tick()
 
         from montaris.core.undo import VolumeFillUndoCommand
-        # Bbox via per-axis ``any`` reductions (~150 ms on the GQR
-        # file) instead of ``np.where(mask)`` (~590 ms). ``np.where``
-        # allocates THREE full-volume int64 index arrays (3 × 348M
-        # entries) just to derive the bbox from the min/max — the
-        # individual voxel coords aren't needed downstream because
-        # the in-place ``labels_3d[mask] = new_label`` write above
-        # already used the mask directly. Per-axis collapse
-        # short-circuits each reduction at the first True, returning
-        # in O(volume) ops instead of O(volume) allocations.
-        zs_idx = np.flatnonzero(mask.any(axis=(1, 2)))
-        ys_idx = np.flatnonzero(mask.any(axis=(0, 2)))
-        xs_idx = np.flatnonzero(mask.any(axis=(0, 1)))
-        bbox = (int(zs_idx[0]), int(zs_idx[-1]) + 1,
-                int(ys_idx[0]), int(ys_idx[-1]) + 1,
-                int(xs_idx[0]), int(xs_idx[-1]) + 1)
-        z0, z1, y0, y1, x0, x1 = bbox
-        mask_crop = mask[z0:z1, y0:y1, x0:x1]
         self.undo_pushed.emit(
             VolumeFillUndoCommand(doc, bbox, mask_crop, 0, new_label)
         )
 
+    def _top_down_orientation(self):
+        """Point the camera straight down the Z axis, oriented like the 2D
+        view (rows top to bottom, columns left to right)."""
+        cam = self._view.camera if self._view is not None else None
+        if cam is None or not hasattr(cam, '_quaternion'):
+            return
+        import math
+        from vispy.util.quaternion import Quaternion
+        # The arcball's default looks along the slab's Y axis (a thin strip
+        # for a z-stack); +90 degrees about X looks down Z, in the 2D view's
+        # orientation (-90 would show it upside down).
+        cam._quaternion = Quaternion.create_from_axis_angle(math.radians(90.0), 1.0, 0.0, 0.0)
+
     def _reset_view(self):
         if self._volumes:
+            self._top_down_orientation()
             self._view.camera.set_range()
             self._view.camera.view_changed()
 
@@ -2107,6 +2437,12 @@ class View3DPanel(QWidget):
                     method=method,
                     cmap=cmap,
                     clim=(0, 255),
+                    # Upload the uint8 data as it is and scale on the GPU.
+                    # vispy's default (texture_format=None) converts the
+                    # whole volume to float32 and rescales it on the CPU
+                    # first: ~12 s and 4x the GPU memory on a 446M-voxel
+                    # stack. (napari creates its volumes the same way.)
+                    texture_format='auto',
                 )
                 # Scale back to full-resolution world coordinates, per axis,
                 # so ray-picks, labels overlays, and paint tools (all of
@@ -2137,6 +2473,9 @@ class View3DPanel(QWidget):
             raise
 
         if self._volumes:
+            if not self._camera_oriented:
+                self._top_down_orientation()
+                self._camera_oriented = True
             self._view.camera.set_range()
 
         # Label: slider × GPU-cap × budget × OOM-retry, with a reason tag.
@@ -2165,14 +2504,58 @@ class View3DPanel(QWidget):
         # it picks up the same downsample stride.
         self._rebuild_labels_overlay()
 
+    def _note_palette_over_limit(self, palette_size):
+        """Say once that past ``_LABELS_EXACT_SLOTS`` slots some ROIs may be
+        drawn in a neighbour's colour: logged now, toasted when the rebuild
+        is over (``_show_pending_palette_toast``)."""
+        if self._palette_limit_noted:
+            return
+        self._palette_limit_noted = True
+        import logging
+        logging.getLogger(__name__).warning(
+            f"{palette_size:,} 3D ROIs: above {_LABELS_EXACT_SLOTS - 1:,} "
+            "the 3D view may draw some in a neighbour's colour.")
+        self._palette_toast_pending = palette_size
+
+    def _show_pending_palette_toast(self):
+        """The over-limit toast, once the pool and upload are done (queued
+        during the build, show_progress()'s event pump would show it first
+        and its timer would run out while the upload holds the window).
+        The timer belongs to this panel and release_gl() stops it; the toast
+        is also skipped if the window is hidden by then, and waits for the
+        end of a rebuild that pumps events while it is due."""
+        size, self._palette_toast_pending = self._palette_toast_pending, None
+        if not size or self._palette_toast_timer is not None:
+            return
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        self._palette_toast_timer = timer
+
+        def show():
+            self._palette_toast_timer = None
+            timer.deleteLater()
+            if self._rebuilding_labels:
+                self._palette_toast_pending = size    # shown when that rebuild ends
+                return
+            host = self.window()
+            toast = getattr(host, 'toast', None)
+            if self._view is None or toast is None or not host.isVisible():
+                return
+            # Short enough for the toast's single 350 px line.
+            toast.show(f"{size:,} 3D ROIs: some colours may be wrong",
+                       "warning", timeout_ms=10000)
+
+        timer.timeout.connect(show)
+        timer.start(0)
+
     def _build_labels_colormap_and_lut(self, labels_meta, max_id, dtype=None):
         """Build (texture_lut, dense_cmap, palette_size).
 
         ``texture_lut[raw_id]`` → dense palette index in ``[0, palette_size]``.
-        Slot 0 is transparent (background). Visible labels occupy slots
-        1..palette_size, sorted by raw id. Hidden / opacity=0 labels map
-        to slot 0 so they render transparent without consuming a palette
-        slot.
+        Slot 0 is transparent (background). Every listed label, visible or
+        hidden, has its own slot 1..palette_size, sorted by raw id; a hidden
+        or opacity-0 label is drawn transparent through its slot's alpha, so
+        a visibility toggle swaps the colours without re-uploading voxels.
 
         Why we need this: vispy's ``Colormap`` is uploaded to a fixed
         1024-pixel 1D GPU LUT (``LUT_len = 1024``). When raw label ids
@@ -2186,7 +2569,10 @@ class View3DPanel(QWidget):
         ``_accelerated_cmap.zero_preserving_modulo`` by pre-mapping
         labels to a small dense palette before GPU upload; we do the
         same here, but keyed by the actual ROI ids so each ROI keeps
-        its user-assigned colour.
+        its user-assigned colour. The overlay now draws through
+        ``_labels_colormap`` (one texel per slot, no resampling); the
+        dense palette still keeps the slot count, and so the colour
+        texture and the voxel texture's dtype, small.
 
         ``dtype`` is accepted for back-compat but ignored — the LUT
         output dtype is chosen below to match ``palette_size``, since
@@ -2207,6 +2593,8 @@ class View3DPanel(QWidget):
         sorted_ids = sorted(int(lid) for lid in labels_meta.keys()
                             if int(lid) > 0 and int(lid) <= max_id)
         palette_size = len(sorted_ids)
+        if palette_size + 1 > _LABELS_EXACT_SLOTS:
+            self._note_palette_over_limit(palette_size)
 
         # Output dtype = smallest unsigned int that fits ``palette_size``
         # (= the largest slot index ever stored in the LUT). Halves GPU
@@ -2238,11 +2626,9 @@ class View3DPanel(QWidget):
             base_alpha = 0.0 if hidden else meta.get('opacity', 128) / 255.0
             cmap_colors[slot] = (r, g, b, base_alpha * self._labels_opacity)
 
-        # ``+ 2`` controls for the (palette_size + 1)-entry cmap with
-        # zero-order interpolation (one step boundary per entry).
-        controls = np.linspace(0.0, 1.0, palette_size + 2, dtype=np.float32)
-        cmap = Colormap(colors=cmap_colors, controls=controls,
-                        interpolation='zero')
+        # One lookup texel per slot (vispy's step Colormap resamples to
+        # 1024 colours and loses slots on large palettes).
+        cmap = _labels_colormap(cmap_colors)
         return texture_lut, cmap, palette_size
 
     def _rebuild_labels_overlay(self):
@@ -2276,6 +2662,7 @@ class View3DPanel(QWidget):
             # even if _do_rebuild_labels_overlay's own finally missed a
             # path (e.g. an exception thrown before its try started).
             self.hide_progress()
+            self._show_pending_palette_toast()
 
     def _do_rebuild_labels_overlay(self):
         """Actual rebuild body. Never call directly — always route through
@@ -2304,25 +2691,25 @@ class View3DPanel(QWidget):
         # LayerPanel's "hide all" sets every VolumeROILayer.visible=False,
         # which hits this path — the slowest case in the old code becomes
         # the fastest.
-        all_hidden = all(
-            (not m.get('visible', True))
-            or int(m.get('opacity', 128)) <= 0
-            for m in doc.labels_meta.values()
-        )
-        if all_hidden:
+        if _labels_all_hidden(doc.labels_meta):
             if self._labels_volume is not None:
                 self._labels_volume.visible = False
                 self._labels_volume.update()
+            # Nothing was uploaded: the texture may now hold older voxels
+            # (an undo, a Fill, the Quality slider while all were hidden).
+            # Forget which ids it holds, so the next show rebuilds from the
+            # current labels instead of only swapping the colours.
+            self._labels_meta_keys = None
             return
         # Build the texture LUT + dense cmap. ``texture_lut`` maps raw
         # label ids to dense palette slots (1..palette_size, 0 =
-        # transparent / hidden). Dense slots dodge vispy's LUT_len=1024
+        # background; a hidden ROI keeps its slot and is transparent
+        # through its colour's alpha). Dense slots dodge vispy's LUT_len=1024
         # resampling that scrambled colours when raw ids spanned a wide
         # sparse range (the neuron_*_branch_labels_full.tif case — 195
         # ids in [0..663], renders showed wrong colours / missing
-        # skeletons). The LUT also folds in visibility/opacity filtering
-        # — hidden labels map to slot 0 so max-pool naturally prefers
-        # visible neighbours, no separate ``id_map`` needed.
+        # skeletons). Visibility/opacity live in the colour table's alpha,
+        # not in the LUT, so a tick-box toggle keeps the uploaded texture.
         # The LUT output dtype is now picked inside the builder based
         # on ``palette_size`` (uint8 ≤255, uint16 ≤65535, else uint32),
         # NOT the input labels' dtype — so a 200-ROI sparse uint16
@@ -2332,8 +2719,8 @@ class View3DPanel(QWidget):
             doc.labels_meta, max_id, dtype=labels.dtype,
         )
         if palette_size == 0:
-            # No visible labels survived the LUT build (every entry was
-            # hidden) — same UX as all_hidden above; just toggle off.
+            # No listed id in 1..max_id: nothing to draw. (Not reached while
+            # max_id is itself a listed id; kept as a guard.)
             if self._labels_volume is not None:
                 self._labels_volume.visible = False
                 self._labels_volume.update()
@@ -2360,9 +2747,10 @@ class View3DPanel(QWidget):
             # structures (e.g. 1-voxel-wide dendrites collapse to a dot
             # grid — the "skeleton" effect). Max-pool preserves any
             # block that contains a nonzero label, matching napari's
-            # behaviour. ``id_map=texture_lut`` doubles as the palette
-            # remap and the visibility filter (hidden ids → slot 0 so
-            # max-pool prefers visible neighbours).
+            # behaviour. ``id_map=texture_lut`` is the palette remap.
+            # Hidden ids keep their slots (transparent in the colour
+            # table), so where a block holds a hidden and a visible ROI
+            # the larger slot wins.
             self.show_progress()
             key = (labels.shape, labels.dtype, block)
             reuse = (self._pooled_labels_key == key
@@ -2393,16 +2781,16 @@ class View3DPanel(QWidget):
             # around. ``copy=False`` skips the internal memcpy since
             # labels_contig is already contiguous and we won't mutate it.
             # ``clim`` matches the dense palette range, NOT raw max_id.
-            # Voxel value `slot` (1..palette_size) maps to LUT texcoord
-            # ``slot / palette_size`` which falls cleanly inside the
-            # palette_size+1 cmap controls — no resampling drift.
-            clim_max = float(palette_size)
+            # Slots 1..palette_size with half a slot of margin each side
+            # (see _labels_clim), so each slot reads the middle of its own
+            # entry of the one-texel-per-slot colormap (_labels_colormap).
+            labels_clim = _labels_clim(palette_size)
             if (self._labels_volume is not None
                     and tuple(getattr(self, '_labels_tex_shape', ())) == labels_contig.shape
                     and getattr(self, '_labels_tex_dtype', None) == labels_contig.dtype):
                 try:
                     self._labels_volume.set_data(
-                        labels_contig, clim=(0, clim_max), copy=False,
+                        labels_contig, clim=labels_clim, copy=False,
                     )
                     self._labels_volume.cmap = cmap
                     self._labels_volume.visible = self._labels_visible
@@ -2439,8 +2827,13 @@ class View3DPanel(QWidget):
                     parent=self._view.scene,
                     method='translucent',
                     cmap=cmap,
-                    clim=(0, clim_max),
+                    clim=labels_clim,
                     interpolation='nearest',
+                    # Slots as they are, scaled on the GPU (see the intensity
+                    # volume). uint32 slots (over 65535 ROIs) have no GPU
+                    # format in vispy: those keep the CPU scaling.
+                    texture_format=('auto' if labels_contig.dtype in (np.uint8, np.uint16)
+                                    else None),
                 )
             except Exception as e:  # noqa: BLE001 — GL upload can fail on edge dtypes
                 print(f"[view_3d] labels overlay failed: {e}")
@@ -2524,6 +2917,9 @@ class View3DPanel(QWidget):
             if q and all(v is not None for v in q):
                 from vispy.util.quaternion import Quaternion
                 cam._quaternion = Quaternion(q[3], q[0], q[1], q[2])
+                # The user's saved angle: the first build must not turn it
+                # back to top-down.
+                self._camera_oriented = True
             cam.view_changed()
         except Exception:
             pass
@@ -2535,6 +2931,11 @@ class View3DPanel(QWidget):
         # on ``self._view.scene`` (None after release).
         if self._downsample_debounce_timer is not None:
             self._downsample_debounce_timer.stop()
+        # Nor the over-limit colour warning: the 3D view is going away.
+        if self._palette_toast_timer is not None:
+            self._palette_toast_timer.stop()
+            self._palette_toast_timer = None
+        self._palette_toast_pending = None
         for vol in self._volumes:
             vol.parent = None
         self._volumes = []

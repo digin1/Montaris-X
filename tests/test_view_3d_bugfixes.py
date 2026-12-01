@@ -340,8 +340,8 @@ def test_dense_palette_lut_avoids_vispy_lut_resampling(qapp):
         assert texture_lut[100] == 3    # next visible id → slot 3
         assert texture_lut[663] == 4    # last visible id → slot 4
         # Cmap has palette_size + 1 colour entries (slot 0 + slots 1..N).
-        from vispy.color import Colormap as VispyCmap
-        assert isinstance(cmap, VispyCmap)
+        from vispy.color.colormap import BaseColormap
+        assert isinstance(cmap, BaseColormap)
         # Slot 0 must be fully transparent (alpha=0).
         assert tuple(cmap.colors.rgba[0]) == (0.0, 0.0, 0.0, 0.0)
         # Slot 1 (raw id 5, red, visible) must be opaque red.
@@ -598,14 +598,15 @@ def test_fast_path_refreshes_via_set_data_not_raw_texture(qapp, monkeypatch):
             "bypassing it leaves _last_data stale and a later clim widen "
             "will re-upload outdated voxels"
         )
-        # ``clim`` is now ``(0, palette_size)`` — palette_size = 2 here
-        # because there are two visible meta entries (id 1 and id 5).
+        # ``clim`` is ``(-0.5, palette_size + 0.5)`` — palette_size = 2
+        # here because there are two visible meta entries (id 1 and id 5).
         # The dense-palette LUT (introduced to avoid vispy's LUT_len=1024
         # resampling that scrambled colours on wide-range raw ids) maps
         # raw id 5 to slot 2 before upload, so clim must reflect the
-        # palette range, not raw max_id.
-        assert captured.get('clim') == (0.0, 2.0), (
-            f"clim should match palette_size (=2), got {captured.get('clim')}"
+        # palette range, not raw max_id; the half-slot margins put each
+        # slot in the middle of its colour entry (test_view_3d_reliability).
+        assert captured.get('clim') == (-0.5, 2.5), (
+            f"clim should span palette_size (=2) +- half a slot, got {captured.get('clim')}"
         )
     finally:
         panel.close()

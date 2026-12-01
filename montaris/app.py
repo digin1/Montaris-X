@@ -1635,8 +1635,10 @@ class MontarisApp(QMainWindow):
         # Push the selected 3D ROI id (if any) into the 3D viewer so the
         # next paint stroke extends it instead of allocating a new id.
         if self._view3d_panel is not None:
-            lid = getattr(layer, 'label_id', None) if getattr(layer, 'is_volume', False) else None
-            self._view3d_panel.set_active_volume_roi_id(lid)
+            is_volume = getattr(layer, 'is_volume', False)
+            lid = getattr(layer, 'label_id', None) if is_volume else None
+            self._view3d_panel.set_active_volume_roi_id(
+                lid, doc=getattr(layer, '_doc', None) if is_volume else None)
 
     _NON_DRAWING_TOOLS = {'Hand', 'Select ROI', 'Transform (selected)', 'Transform All',
                           'Move (selected)', 'Move All'}
@@ -2682,11 +2684,15 @@ class MontarisApp(QMainWindow):
             # Carry the LayerPanel's current selection into the new panel so
             # a paint stroke right after opening extends the selected ROI.
             sel = self.canvas._active_layer
-            lid = getattr(sel, 'label_id', None) if getattr(sel, 'is_volume', False) else None
-            panel.set_active_volume_roi_id(lid)
+            is_volume = getattr(sel, 'is_volume', False)
+            lid = getattr(sel, 'label_id', None) if is_volume else None
+            panel.set_active_volume_roi_id(
+                lid, doc=getattr(sel, '_doc', None) if is_volume else None)
+
             # Filter the sidebar to 3D ROIs only so 2D-only ROIs don't show
-            # up as dead rows while the 3D viewer is active.
-            self.layer_panel.set_3d_mode(True)
+            # up as dead rows while the 3D viewer is active, and grey the 3D
+            # ROIs of channels the 3D view does not show or edit.
+            self.layer_panel.set_3d_mode(True, edit_doc=panel.edit_doc_if_several())
         finally:
             self.setUpdatesEnabled(True)
         # Heavy GPU upload happens on the next event-loop tick (deferred

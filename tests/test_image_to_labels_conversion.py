@@ -141,7 +141,7 @@ def test_convert_volume_image_creates_3d_labels_when_3d_open(app):
     np.testing.assert_array_equal(doc.labels_3d == 2, vol == 2)
     assert app.canvas._active_layer is wrappers[0]
     panel.refresh_labels.assert_called()
-    panel.set_active_volume_roi_id.assert_called_with(wrappers[0].label_id)
+    panel.set_active_volume_roi_id.assert_called_with(wrappers[0].label_id, doc=doc)
     toast.assert_called_once()
 
 

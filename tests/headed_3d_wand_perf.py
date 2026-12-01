@@ -1,8 +1,10 @@
-"""Headed measurement of the 3D wand path on the GQR183 file (851 MB
-intensity, 348M voxels). Breaks the wand into discrete steps and times
-each so we can identify the bottleneck.
+"""Headed baseline of the 3D wand as it was before ``view_3d._wand_region``
+(a whole-volume flood), on the GQR183 file (851 MB intensity, 348M voxels).
+It times each of the old steps to show where the time went; it does not
+run the current wand.
 
-The wand currently does:
+The wand did (before ``view_3d._wand_region``, which floods a growing
+box around the seed instead of the whole volume):
   1. ``self._active_channel_volume()``         — return ref to vol (no copy)
   2. ``int(vol[seed_tuple])``                  — single voxel
   3. ``np.minimum(vol, seed_val)``             — full 851 MB uint16 COPY
