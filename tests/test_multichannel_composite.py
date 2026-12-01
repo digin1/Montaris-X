@@ -348,6 +348,45 @@ def test_switching_channel_keeps_each_channels_brightness(opened_two_channel):
     assert (_pixel(app, 5, H // 2), _pixel(app, W - 5, H // 2)) == before
 
 
+def test_switching_montage_and_back_keeps_the_brightness_set_on_the_slider(app, tmp_path):
+    """GitLab #3: Composite View over separate single-channel montage files.
+    Brightness set on one with the slider; switching to the other montage and
+    back must leave the merged image as it was, while the slider follows the
+    active montage (on 467c577 the merge changed on every switch)."""
+    paths = []
+    for i in range(2):
+        data = np.full((H, W), 100, dtype=np.uint16)
+        data[:, i * (W // 2):(i + 1) * (W // 2)] = 3000          # bright in its own half
+        data[0, 0] = 0                                           # keep min..max non-trivial
+        path = tmp_path / f"section_ch{i}.tif"
+        tifffile.imwrite(str(path), data)
+        paths.append(path)
+    _open(app, paths)
+    app.display_panel.composite_cb.setChecked(True)
+    QApplication.processEvents()
+    assert app._composite_mode and len(app._documents) == 2
+    active = app._active_doc_index
+    other = 1 - active
+    slider = app.adjustments_panel.brightness_slider
+
+    def merged():
+        return [_pixel(app, x, H // 2) for x in (5, W // 2 - 5, W // 2 + 5, W - 5)]
+
+    before = merged()
+    slider.setValue(-60)                                         # as the user drags it
+    app._apply_adjustments()                                     # the slider's debounce, now
+    adjusted = merged()
+    assert adjusted != before                                    # the slider took effect
+    app._doc_combo.setCurrentIndex(other)
+    QApplication.processEvents()
+    assert slider.value() == 0                                   # the other montage's own setting
+    assert merged() == adjusted
+    app._doc_combo.setCurrentIndex(active)
+    QApplication.processEvents()
+    assert slider.value() == -60
+    assert merged() == adjusted
+
+
 def test_switching_channel_keeps_a_windowed_channel(app, tmp_path):
     from montaris.core.adjustments import ImageAdjustments
     path = tmp_path / "ranged.tif"
