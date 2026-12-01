@@ -19,7 +19,7 @@ Open the file with **File > Open Image(s)...** (`Ctrl+O`). Each channel becomes 
 - A channel with no saved color shows gray on its own. In the merge it takes a default color from its position in the Montage list: red, green, blue, cyan, magenta, yellow, then repeating.
 - A 16- or 32-bit channel with no saved display range is stretched from its own darkest to its brightest value; an 8-bit one is shown as it is.
 - **Z-stacks with channels:** the z-stack dialog asks how to load the stack (max-intensity projection, a single slice, or synced). The channels keep their colors, and the Z slider moves all channels of the file together.
-- **3D view with several channels:** the 3D view shows and edits the 3D ROIs of the first z-stack channel (named next to **Editing:** in its tool bar). Other channels' 3D ROIs are greyed in the ROI list, and Paint, Fill and Wand refuse them; select one of the first channel's 3D ROIs (or add one with **+**) instead.
+- **3D view with several channels:** the 3D view shows and edits the 3D ROIs of the first z-stack channel (named next to **Editing:** in its tool bar). Other channels' 3D ROIs are grayed in the ROI list, and Paint, Fill and Wand refuse them; select one of the first channel's 3D ROIs (or add one with **+**) instead. See [3D View](3d-view.md).
 - **Large images:** above 4 megapixels you are asked for a downsample factor. See [Downsampling](#downsampling).
 
 ## Composite View

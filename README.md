@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/montaris-x/"><img src="https://img.shields.io/pypi/v/montaris-x?color=blue&v=2.2.2" alt="PyPI"></a>
-  <a href="https://pypi.org/project/montaris-x/"><img src="https://img.shields.io/pypi/pyversions/montaris-x?v=2.2.2" alt="Python"></a>
+  <a href="https://pypi.org/project/montaris-x/"><img src="https://img.shields.io/pypi/v/montaris-x?color=blue&v=2.3.0" alt="PyPI"></a>
+  <a href="https://pypi.org/project/montaris-x/"><img src="https://img.shields.io/pypi/pyversions/montaris-x?v=2.3.0" alt="Python"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/digin1/Montaris-X" alt="License"></a>
   <a href="https://github.com/digin1/Montaris-X/actions"><img src="https://img.shields.io/github/actions/workflow/status/digin1/Montaris-X/tests.yml?label=tests" alt="Tests"></a>
 </p>
@@ -80,16 +80,6 @@ python -m montaris
 montaris
 ```
 
-### Optional: GPU Acceleration
-
-Install [Numba](https://numba.pydata.org/) for JIT-compiled rendering on large images:
-
-```bash
-pip install montaris-x[accel]
-# or, if installing from source:
-pip install numba
-```
-
 ---
 
 ## Features
@@ -116,6 +106,15 @@ pip install numba
 - **Composited overlay** — export the ROI overlay as a single PNG
 - **Batch instructions** — JSON/TXT instruction files for automated workflows
 - **Drag-and-drop** — drop images and ROI ZIPs directly onto the window
+
+### 3D & Z-Stacks
+- **Z-stack import** — open z-stack TIFFs as a max-intensity projection, a single slice, or one channel per file scrubbed in lockstep; a Z slider moves through the stack
+- **3D view** — the volume in the main window (MIP, Attenuated MIP, Translucent, Additive, Average), first opening top-down like the 2D image
+- **3D ROIs** — Fill, Wand, Paint and Erase directly in 3D, with undo; listed with your other ROIs and drawn as cross-sections on the 2D canvas
+- **Labels TIFF** — save and load 3D ROIs as a labels TIFF with a names/colors file (napari opens it as an image you can convert to Labels), or flatten them to per-slice 2D ROIs
+- **Convert to Labels** — turn a label image into one ROI per value, in 2D or 3D (in 3D, existing 3D ROIs are kept)
+
+See the [3D View guide](https://digindominic.me/Montaris-X/docs/user-guide/3d-view).
 
 ### Grid Canvas
 - **Multi-image workspace** — define an NxM grid (up to 4x4) to work with multiple images side-by-side
@@ -262,7 +261,8 @@ This produces `.whl` and `.tar.gz` files in `dist/` for distribution.
 - **Python** 3.10 or higher (for source/PyPI installation)
 - **OS:** Windows 10+, macOS 11+, or Linux (X11/Wayland with EGL)
 - **RAM:** 4 GB minimum, 8 GB+ recommended for large images
-- **Dependencies:** PySide6, NumPy, SciPy, scikit-image, tifffile, Pillow, psutil
+- **Dependencies** (installed automatically): PySide6, NumPy, SciPy, scikit-image, tifffile, Pillow, psutil, Numba, VisPy, PyOpenGL, QtAwesome
+- **3D view:** a graphics driver with OpenGL 3.0 or later
 
 ### Linux System Dependencies
 

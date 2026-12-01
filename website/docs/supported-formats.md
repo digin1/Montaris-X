@@ -36,6 +36,7 @@ Montaris-X uses [tifffile](https://github.com/cgohlke/tifffile) for TIFF reading
 | **ImageJ ROI**      | `.roi`          | Binary ImageJ ROI format. Single region per file. |
 | **ImageJ ZIP**      | `.zip`          | ZIP bundle of multiple `.roi` files. Compatible with ImageJ ROI Manager. |
 | **PNG Mask**        | `.png`          | Binary mask image (black = background, white = ROI). |
+| **Labels TIFF (3D ROIs)** | `.tif` + `.labels.json` | One whole number per 3D ROI (0 = background); the JSON keeps names and colors. See [3D View](user-guide/3d-view.md). |
 
 ### ImageJ Compatibility
 
@@ -63,3 +64,4 @@ Instruction files define batch workflows for automated ROI creation and processi
 | ROI Bundle           | `.zip`    | ZIP of `.roi` files                      |
 | Individual Masks     | `.png`    | One PNG per ROI layer                    |
 | Composited Overlay   | `.png`    | All ROIs combined as a single colored image |
+| 3D ROIs              | `.tif` + `.labels.json` | Labels TIFF with a names/colors file |

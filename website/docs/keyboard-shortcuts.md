@@ -72,6 +72,23 @@ Complete reference of all keyboard shortcuts in Montaris-X.
 | `Enter`     | Finish Polygon       |
 | `Escape`    | Cancel / Clear selection |
 
+## 3D View
+
+While the 3D view is open, these keys replace the 2D tool keys. See [3D View](user-guide/3d-view.md).
+
+| Shortcut                     | Action                            |
+|------------------------------|-----------------------------------|
+| `V`                          | Navigate                          |
+| `F`                          | Fill                              |
+| `W`                          | Wand                              |
+| `P`                          | Paint                             |
+| `E`                          | Erase                             |
+| `Space` (hold)               | Navigate while held               |
+| `R`                          | Reset View (look straight down)   |
+| `=` / `-`                    | Zoom in / out                     |
+| `Shift+Left` / `Shift+Right` | Rotate 15°                        |
+| `Shift+Up` / `Shift+Down`    | Tilt 15°                          |
+
 ## Navigation
 
 | Shortcut              | Action              |

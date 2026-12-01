@@ -20,6 +20,7 @@ const sidebars = {
         'user-guide/layer-management',
         'user-guide/import-export',
         'user-guide/multi-channel',
+        'user-guide/3d-view',
         'user-guide/session-management',
         'user-guide/image-adjustments',
         'user-guide/display-modes',
