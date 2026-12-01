@@ -75,10 +75,19 @@ class TestLayerPanelFeatures:
         assert "(1)" in app.layer_panel.header.text()
 
     def test_refresh_shows_index(self, qapp, app_with_image):
+        """Each row shows its stack number: drawn in the row's icon, before the
+        colour square (18e899a), not in the text."""
+        from montaris.layers import ROILayer
         app = app_with_image
+        first = app.layer_stack.roi_layers[0]
+        second = ROILayer("ROI 2", 120, 100)
+        app.layer_stack.add_roi(second)
+        second.color = first.color          # add_roi recolours; force the same colour
         app.layer_panel.refresh()
-        item = app.layer_panel.list_widget.item(1)
-        assert item.text().startswith("(1)")
+        rows = [app.layer_panel.list_widget.item(r) for r in (1, 2)]
+        assert [r.text() for r in rows] == ["ROI 1", "ROI 2"]
+        icons = [r.icon().pixmap(64, 16).toImage() for r in rows]
+        assert not icons[0].isNull() and icons[0] != icons[1]          # only the number differs
 
     def test_global_opacity_slider(self, qapp, app_with_image):
         app = app_with_image

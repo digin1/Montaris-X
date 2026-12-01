@@ -179,20 +179,26 @@ class TestCanvasSelection:
         app.canvas._selection.set([roi2])
         assert app.canvas._active_layer is roi2
 
-    def test_selection_highlights_created(self, app_with_image):
+    def test_selection_highlights_created(self, app_with_image, drawn_selected):
         app = app_with_image
         roi = app.layer_stack.roi_layers[0]
         roi.mask[10:30, 10:30] = 255
+        app.canvas.refresh_overlays()
+        app.canvas._selection.clear()            # the fixture made it active (selected)
+        assert not drawn_selected(app, roi)
         app.canvas._selection.set([roi])
-        assert len(app.canvas._selection_highlight_items) == 1
+        assert drawn_selected(app, roi)
 
-    def test_selection_highlights_cleared(self, app_with_image):
+    def test_selection_highlights_cleared(self, app_with_image, drawn_selected):
         app = app_with_image
         roi = app.layer_stack.roi_layers[0]
         roi.mask[10:30, 10:30] = 255
-        app.canvas._selection.set([roi])
+        app.canvas.refresh_overlays()
         app.canvas._selection.clear()
-        assert len(app.canvas._selection_highlight_items) == 0
+        app.canvas._selection.set([roi])
+        assert drawn_selected(app, roi)
+        app.canvas._selection.clear()
+        assert not drawn_selected(app, roi)
 
 
 # ------------------------------------------------------------------

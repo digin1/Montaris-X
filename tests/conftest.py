@@ -14,6 +14,13 @@ from montaris.layers import LayerStack, ImageLayer, ROILayer
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# Standalone scripts, not pytest tests: the first two start an os._exit(99)
+# watchdog when imported; the rest are benchmarks (same list as tests.yml).
+collect_ignore = [
+    "test_session_headed.py", "test_session_zoom_crash.py",
+    "peak_memory_test.py", "bench_memory.py", "bench_snapshot_memory.py", "bench_cpu.py",
+]
+
 
 # ── Markers ───────────────────────────────────────────────────────────
 
@@ -41,6 +48,24 @@ def _shutdown_worker_pool():
     yield
     from montaris.core.workers import shutdown_pool
     shutdown_pool()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolated_app_settings(tmp_path_factory):
+    """The app's QSettings go to a throwaway INI file for the whole run, so
+    closing a test window never rewrites the user's own Montaris settings
+    (~/.config on Linux, the registry on Windows, preferences on macOS)."""
+    import montaris.app as montaris_app
+    from PySide6.QtCore import QSettings
+    path = str(tmp_path_factory.mktemp("montaris-settings") / "Montaris-X.ini")
+
+    class _ScratchSettings(QSettings):
+        def __init__(self, *_args, **_kwargs):
+            super().__init__(path, QSettings.IniFormat)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(montaris_app, "QSettings", _ScratchSettings)
+        yield
 
 
 @pytest.fixture(scope="session")
@@ -103,6 +128,30 @@ def app(qapp):
     window.show()
     yield window
     window.close()
+
+
+@pytest.fixture
+def drawn_selected(qapp):
+    """drawn_selected(app, roi) -> True when the ROI is drawn on the canvas
+    with the selection outline (cyan, ``active_boundary_color``)."""
+    from PySide6.QtGui import QImage
+
+    def check(app, roi):
+        qapp.processEvents()
+        colour = tuple(app.layer_stack.active_boundary_color)
+        assert tuple(roi.color[:3]) != colour, "ROI fill matches the selection outline"
+        item = app.canvas._roi_items.get(id(roi))
+        if item is None or not item.isVisible():
+            return False
+        image = item.image()
+        if image is None or image.isNull():
+            return False
+        img = image.convertToFormat(QImage.Format_RGBA8888)
+        px = np.frombuffer(img.constBits(), np.uint8).reshape(
+            img.height(), img.bytesPerLine() // 4, 4)[:, :img.width()]
+        outline = np.all(px[..., :3] == colour, axis=-1)
+        return bool((outline & (px[..., 3] > 0)).any())
+    return check
 
 
 @pytest.fixture

@@ -5,7 +5,7 @@ tool switching, and edge cases that would be caught during manual testing.
 """
 import numpy as np
 import pytest
-from PySide6.QtCore import QPointF, Qt, QEvent
+from PySide6.QtCore import QPointF, QRectF, Qt, QEvent
 from PySide6.QtGui import QMouseEvent, QKeyEvent, QWheelEvent
 from PySide6.QtWidgets import QApplication
 from montaris.layers import ROILayer, ImageLayer
@@ -59,11 +59,15 @@ class TestZoomPan:
         assert app.canvas.transform().m11() < zoomed_scale
 
     def test_fit_to_window(self, app_with_image):
+        """Zoomed in, then Fit: the whole image is in view and fills it one way."""
         app = app_with_image
         app.canvas.scale(5.0, 5.0)
         app.canvas.fit_to_window()
-        # Scale should be reasonable (not 5x)
-        assert app.canvas.transform().m11() < 5.0
+        h, w = app.layer_stack.image_layer.shape[:2]
+        shown = app.canvas.mapFromScene(QRectF(0, 0, w, h)).boundingRect()
+        view = app.canvas.viewport().rect()
+        assert view.adjusted(-2, -2, 2, 2).contains(shown)
+        assert max(shown.width() / view.width(), shown.height() / view.height()) > 0.9
 
     def test_reset_zoom(self, app_with_image):
         app = app_with_image
@@ -80,10 +84,71 @@ class TestSelectionInteraction:
     def test_ctrl_click_selects_roi(self, app_two_rois):
         app = app_two_rois
         roi1 = app.layer_stack.roi_layers[0]
+        app.canvas._selection.clear()            # the fixture made ROI 1 active (selected)
         # Directly use selection model (simulates Ctrl+click hit)
         app.canvas._selection.toggle(roi1)
         assert app.canvas._selection.contains(roi1)
         assert app.canvas._active_layer is roi1
+
+    @pytest.mark.parametrize("tool_name", [
+        pytest.param("Hand", marks=pytest.mark.xfail(strict=True, reason=(
+            "Known issue (since 1.0): with the Hand tool, which the app starts "
+            "on, a Ctrl+click pans instead of selecting. To be fixed with the "
+            "rest of the canvas's Ctrl+click routing (Move's Ctrl+click "
+            "components are not reachable either)."))),
+        "Brush",
+    ])
+    def test_real_ctrl_click_toggles_selection_with_any_tool(self, app_two_rois, tool_name):
+        """A Ctrl+click on the canvas toggles the ROI under it (Shortcuts:
+        "Ctrl+Click: Toggle ROI selection")."""
+        app = app_two_rois
+        roi1, roi2 = app.layer_stack.roi_layers[0], app.layer_stack.roi_layers[1]
+        assert getattr(app.canvas._tool, 'is_hand', False)       # the app starts on the Hand tool
+        app.tool_panel._select_tool(tool_name)
+        masks_before = [r.mask.copy() for r in (roi1, roi2)]
+        app.canvas._selection.clear()
+
+        def ctrl_click(x, y):
+            pos = QPointF(app.canvas.mapFromScene(QPointF(x, y)))
+            app.canvas.mousePressEvent(make_mouse_event(
+                QEvent.MouseButtonPress, pos, modifiers=Qt.ControlModifier))
+            app.canvas.mouseReleaseEvent(make_mouse_event(
+                QEvent.MouseButtonRelease, pos, modifiers=Qt.ControlModifier))
+            QApplication.processEvents()
+
+        ctrl_click(20, 20)
+        assert app.canvas._selection.layers == [roi1]
+        ctrl_click(60, 60)
+        assert set(app.canvas._selection.layers) == {roi1, roi2}
+        ctrl_click(20, 20)
+        assert app.canvas._selection.layers == [roi2]
+        ctrl_click(110, 5)                       # empty space clears
+        assert app.canvas._selection.count == 0
+        assert all(np.array_equal(m, r.mask) for m, r in zip(masks_before, (roi1, roi2)))
+
+    def test_ctrl_drag_with_the_hand_tool_still_pans(self, app_two_rois):
+        """Ctrl+drag with the Hand tool pans, and leaves the selection alone
+        (whatever fixes Ctrl+click with the Hand tool must keep this)."""
+        app = app_two_rois
+        roi1, roi2 = app.layer_stack.roi_layers[0], app.layer_stack.roi_layers[1]
+        app.tool_panel._select_tool("Hand")
+        app.canvas.scale(4.0, 4.0)
+        app.canvas.centerOn(60, 50)
+        QApplication.processEvents()
+        app.canvas._selection.set([roi1])
+        hs, vs = app.canvas.horizontalScrollBar(), app.canvas.verticalScrollBar()
+        before = (hs.value(), vs.value())
+        start = QPointF(app.canvas.mapFromScene(QPointF(60, 60)))      # on ROI 2
+        end = start + QPointF(80, 60)
+        app.canvas.mousePressEvent(make_mouse_event(
+            QEvent.MouseButtonPress, start, modifiers=Qt.ControlModifier))
+        app.canvas.mouseMoveEvent(QMouseEvent(
+            QEvent.MouseMove, end, end, Qt.NoButton, Qt.LeftButton, Qt.ControlModifier))
+        app.canvas.mouseReleaseEvent(make_mouse_event(
+            QEvent.MouseButtonRelease, end, modifiers=Qt.ControlModifier))
+        QApplication.processEvents()
+        assert (hs.value(), vs.value()) != before                       # it panned
+        assert app.canvas._selection.layers == [roi1]                   # selection as it was
 
     def test_ctrl_click_toggle_off(self, app_two_rois):
         app = app_two_rois
@@ -96,6 +161,7 @@ class TestSelectionInteraction:
         app = app_two_rois
         roi1 = app.layer_stack.roi_layers[0]
         roi2 = app.layer_stack.roi_layers[1]
+        app.canvas._selection.clear()            # the fixture made ROI 1 active (selected)
         app.canvas._selection.toggle(roi1)
         app.canvas._selection.toggle(roi2)
         assert app.canvas._selection.count == 2
@@ -111,28 +177,33 @@ class TestSelectionInteraction:
         app.canvas._selection.clear()
         assert app.canvas._selection.count == 0
 
-    def test_highlights_match_selection(self, app_two_rois):
+    # Selection is drawn into each ROI's own overlay (cyan outline) since
+    # b361b92; there are no separate highlight items any more.
+
+    def test_highlights_match_selection(self, app_two_rois, drawn_selected):
         app = app_two_rois
         roi1 = app.layer_stack.roi_layers[0]
         roi2 = app.layer_stack.roi_layers[1]
+        app.canvas._selection.set([roi2])
+        assert drawn_selected(app, roi2) and not drawn_selected(app, roi1)
         app.canvas._selection.set([roi1, roi2])
-        assert len(app.canvas._selection_highlight_items) == 2
+        assert drawn_selected(app, roi1) and drawn_selected(app, roi2)
 
-    def test_highlights_cleared_on_deselect(self, app_two_rois):
+    def test_highlights_cleared_on_deselect(self, app_two_rois, drawn_selected):
         app = app_two_rois
         roi1 = app.layer_stack.roi_layers[0]
         app.canvas._selection.set([roi1])
-        assert len(app.canvas._selection_highlight_items) == 1
+        assert drawn_selected(app, roi1)
         app.canvas._selection.clear()
-        assert len(app.canvas._selection_highlight_items) == 0
+        assert not drawn_selected(app, roi1)
 
-    def test_highlight_empty_roi_skipped(self, app_two_rois):
+    def test_highlight_empty_roi_skipped(self, app_two_rois, drawn_selected):
         app = app_two_rois
         empty_roi = ROILayer("Empty", 120, 100)
         app.layer_stack.add_roi(empty_roi)
         app.canvas._selection.set([empty_roi])
-        # Empty ROI has no bbox, so no highlight
-        assert len(app.canvas._selection_highlight_items) == 0
+        # An empty ROI draws nothing, selected or not
+        assert not drawn_selected(app, empty_roi)
 
 
 # ------------------------------------------------------------------
@@ -142,15 +213,15 @@ class TestSelectionInteraction:
 class TestLayerPanelSync:
     def test_canvas_selection_syncs_to_layer_panel(self, app_two_rois):
         app = app_two_rois
-        roi1 = app.layer_stack.roi_layers[0]
-        app.canvas._selection.set([roi1])
+        roi2 = app.layer_stack.roi_layers[1]
+        app.canvas._selection.set([roi2])        # a change (ROI 1 starts selected)
         # Check that the layer panel has the correct item selected
         selected_items = app.layer_panel.list_widget.selectedItems()
         roi_selected = [
             item for item in selected_items
             if item.data(Qt.UserRole) and item.data(Qt.UserRole)[0] == "roi"
         ]
-        assert len(roi_selected) >= 1
+        assert [item.text() for item in roi_selected] == [roi2.name]
 
     def test_select_all_syncs_to_panel(self, app_two_rois):
         app = app_two_rois
@@ -449,13 +520,13 @@ class TestEdgeCases:
         app.canvas._selection.clear()
         assert app.canvas._selection.count == 0
 
-    def test_selection_with_zoom(self, app_two_rois):
+    def test_selection_with_zoom(self, app_two_rois, drawn_selected):
         """Selection highlights should work at any zoom level."""
         app = app_two_rois
         app.canvas.scale(3.0, 3.0)
-        roi1 = app.layer_stack.roi_layers[0]
-        app.canvas._selection.set([roi1])
-        assert len(app.canvas._selection_highlight_items) == 1
+        roi2 = app.layer_stack.roi_layers[1]
+        app.canvas._selection.set([roi2])
+        assert drawn_selected(app, roi2)
 
     def test_multi_undo_then_redo(self, app_two_rois):
         """Full undo/redo cycle with compound offset command."""

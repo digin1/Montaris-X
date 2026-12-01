@@ -139,14 +139,20 @@ class TestMergeSelected:
         assert len(app.layer_stack.roi_layers) == count_before - 1
 
     def test_merge_single_roi_noop(self, app):
-        """Merging with only one ROI selected does nothing."""
+        """Merging with only one ROI selected does nothing but say so."""
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QMessageBox
         panel = app.layer_panel
         count_before = len(app.layer_stack.roi_layers)
         panel.list_widget.clearSelection()
         panel.list_widget.item(1).setSelected(True)
         QApplication.processEvents()
-        panel._merge_selected()
+        # The message box is modal: unpatched it waits for a click forever
+        # (this hung CI half-way through the suite).
+        with patch.object(QMessageBox, "information") as told:
+            panel._merge_selected()
         assert len(app.layer_stack.roi_layers) == count_before
+        assert told.call_count == 1 and "at least 2" in told.call_args.args[2]
 
 
 # ── _insert_roi_at ──────────────────────────────────────────────────────

@@ -12,6 +12,9 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # A modal dialog left open in a test would otherwise hold the runner
+    # for GitHub's 6-hour default.
+    timeout-minutes: 40
 
     steps:
       - uses: actions/checkout@v4
