@@ -1,0 +1,3 @@
+# Ship the tests with what they need to run (conftest.py, helpers.py,
+# __init__.py); setuptools would otherwise take only tests/test*.py.
+recursive-include tests *.py

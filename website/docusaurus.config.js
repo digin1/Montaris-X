@@ -80,7 +80,7 @@ const config = {
             downloadUrl: 'https://pypi.org/project/montaris-x/',
             softwareHelp: `${canonicalUrl}docs/getting-started/installation`,
             screenshot: `${canonicalUrl}img/demo.gif`,
-            softwareVersion: '2.3.0',
+            softwareVersion: '2.3.1',
             license: 'https://opensource.org/licenses/MIT',
             isAccessibleForFree: true,
             offers: {

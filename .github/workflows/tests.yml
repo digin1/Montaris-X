@@ -38,3 +38,19 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: pytest tests/ -v --ignore=tests/peak_memory_test.py --ignore=tests/bench_memory.py --ignore=tests/bench_snapshot_memory.py --ignore=tests/bench_cpu.py --ignore=tests/test_session_headed.py --ignore=tests/test_session_zoom_crash.py
+
+      - name: The source package's tests can be collected
+        # PyPI's source package ships tests/; they must import and collect
+        # there too (2.3.0 shipped them without conftest.py and helpers.py).
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pip install build
+          python -m build --sdist --outdir "$RUNNER_TEMP/sdist"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar xzf "$RUNNER_TEMP"/sdist/*.tar.gz -C "$RUNNER_TEMP/unpacked" --strip-components=1
+          cd "$RUNNER_TEMP/unpacked"
+          test -f tests/__init__.py
+          test -f tests/conftest.py
+          test -f tests/helpers.py
+          python -m pytest --collect-only -q -p no:cacheprovider
