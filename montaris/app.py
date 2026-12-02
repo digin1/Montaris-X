@@ -177,6 +177,8 @@ def _save_session_from_snapshots(session_dir, snapshots, meta, volume_labels=Non
         roi_files.append(filename)
 
     meta['roi_files'] = roi_files
+    # Outlines along pixel edges (2.3.1+); older sessions are read the old way
+    meta['roi_coordinate_space'] = 'pixel_edges'
 
     # ``volume_labels`` accepts two shapes:
     #   - legacy 2-tuple ``(labels_3d, labels_meta)`` for a single doc,
@@ -273,8 +275,6 @@ class MontarisApp(QMainWindow):
         self._setup_toolbar()
         self.setAcceptDrops(True)
 
-        # Alternative redo shortcut (Ctrl+Shift+Z)
-        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self.redo)
         # Tool shortcuts (H.15)
         QShortcut(QKeySequence("Ctrl+B"), self, lambda: self.tool_panel._select_tool('Brush'))
         QShortcut(QKeySequence("Ctrl+U"), self, lambda: self.tool_panel._select_tool('Bucket Fill'))
@@ -337,6 +337,7 @@ class MontarisApp(QMainWindow):
         self.canvas = cell.canvas
         self.layer_stack = cell.layer_stack
         self.undo_stack = cell.undo_stack
+        self.undo_stack.on_change = self._on_edit_recorded
         self._adjustments = cell.adjustments
         self._documents = cell.documents
         self._active_doc_index = cell.active_doc_index
@@ -854,7 +855,10 @@ class MontarisApp(QMainWindow):
         edit_menu.addAction(undo_act)
 
         redo_act = self._icon_act('fa6s.rotate-right', "&Redo")
-        redo_act.setShortcut(QKeySequence.Redo)
+        # Both keys on every platform, bound once: the platform's standard
+        # Redo key is Ctrl+Shift+Z on Linux and Ctrl+Y on Windows, and a
+        # second binding of the same key makes Qt run neither.
+        redo_act.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
         redo_act.triggered.connect(self.redo)
         edit_menu.addAction(redo_act)
 
@@ -1163,6 +1167,7 @@ class MontarisApp(QMainWindow):
         self.canvas = cell.canvas
         self.layer_stack = cell.layer_stack
         self.undo_stack = cell.undo_stack
+        self.undo_stack.on_change = self._on_edit_recorded
         self._adjustments = cell.adjustments
         self._documents = cell.documents
         self._active_doc_index = cell.active_doc_index
@@ -3343,6 +3348,7 @@ class MontarisApp(QMainWindow):
             for roi in self.layer_stack.roi_layers:
                 roi.flatten_offset()
                 _last_pe = should_process_events(_last_pe)
+        self._on_edit_recorded(None)     # flattening clips off-canvas pixels
 
     # ── Session save / restore ──────────────────────────────────────
 
@@ -3600,8 +3606,14 @@ class MontarisApp(QMainWindow):
 
     def _restore_session_rois(self, folder, meta):
         """Import ROIs from a session folder."""
-        from montaris.io.imagej_roi import read_imagej_roi, imagej_roi_to_mask, scale_roi_dict
+        from montaris.io.imagej_roi import (
+            read_imagej_roi, imagej_roi_to_mask, scale_roi_dict,
+            legacy_session_roi_to_mask, looks_like_legacy_session_roi)
 
+        # Sessions saved before 2.3.1 hold outlines through rounded pixel
+        # centres: restore those exactly as earlier versions did. Each file
+        # is checked, in case a save over an old session stopped part-way.
+        legacy_session = meta.get('roi_coordinate_space') != 'pixel_edges'
         roi_names = meta.get('roi_names', [])
         roi_colors = meta.get('roi_colors', [])
         roi_opacities = meta.get('roi_opacities', [])
@@ -3648,9 +3660,20 @@ class MontarisApp(QMainWindow):
 
             try:
                 roi_data = read_imagej_roi(roi_path)
-                if need_scale:
-                    roi_data = scale_roi_dict(roi_data, scale, scale)
-                mask = imagej_roi_to_mask(roi_data, img_w, img_h)
+                if legacy_session and looks_like_legacy_session_roi(roi_data):
+                    mask = legacy_session_roi_to_mask(
+                        roi_data, img_w, img_h, scale if need_scale else None)
+                elif need_scale and session_ds == 1 and current_ds > 1:
+                    # a full-size session shown downsampled: fill the
+                    # full-size outlines at the pixels the image shows
+                    mask = imagej_roi_to_mask(roi_data, img_w, img_h,
+                                              sample_stride=current_ds)
+                else:
+                    if need_scale:
+                        roi_data = scale_roi_dict(roi_data, scale, scale,
+                                                  sample_origin=scale < 1,
+                                                  source_ds=session_ds)
+                    mask = imagej_roi_to_mask(roi_data, img_w, img_h)
                 if not mask.any():
                     continue
 
@@ -3986,9 +4009,11 @@ class MontarisApp(QMainWindow):
             def _decode_and_compress(path, tw, th, do_scale, sx, sy):
                 """Read .roi file, rasterize mask, and RLE-compress immediately."""
                 roi_dict = read_imagej_roi(path)
-                if do_scale:
-                    roi_dict = scale_roi_dict(roi_dict, sx, sy)
-                mask = imagej_roi_to_mask(roi_dict, tw, th)
+                if do_scale:        # downsampled image: the shown pixels of the full-size ROI
+                    mask = imagej_roi_to_mask(roi_dict, tw, th, sample_stride=ds)
+                    roi_dict = scale_roi_dict(roi_dict, sx, sy, sample_origin=True)
+                else:
+                    mask = imagej_roi_to_mask(roi_dict, tw, th)
                 t, b = roi_dict['top'], roi_dict['bottom']
                 l, r = roi_dict['left'], roi_dict['right']
                 t = max(0, t); l = max(0, l)
@@ -4513,14 +4538,16 @@ class MontarisApp(QMainWindow):
                         roi_dict = read_imagej_roi(data)
                         max_w = max(max_w, roi_dict['right'])
                         max_h = max(max_h, roi_dict['bottom'])
+                        # Outline coordinates are pixel corners: an ROI that
+                        # reaches the right edge has x == image width.
                         if roi_dict.get('x_coords') is not None:
-                            max_w = max(max_w, int(roi_dict['x_coords'].max()) + 1)
-                            max_h = max(max_h, int(roi_dict['y_coords'].max()) + 1)
+                            max_w = max(max_w, int(np.ceil(roi_dict['x_coords'].max())))
+                            max_h = max(max_h, int(np.ceil(roi_dict['y_coords'].max())))
                         if roi_dict.get('paths'):
                             for sub_path in roi_dict['paths']:
                                 for x, y in sub_path:
-                                    max_w = max(max_w, int(x) + 1)
-                                    max_h = max(max_h, int(y) + 1)
+                                    max_w = max(max_w, int(np.ceil(x)))
+                                    max_h = max(max_h, int(np.ceil(y)))
                         roi_entries.append(('roi', base, roi_dict))
                     elif lower.endswith('.png'):
                         roi_entries.append(('png', base, data))
@@ -4558,10 +4585,14 @@ class MontarisApp(QMainWindow):
                 from montaris.core.rle import rle_encode
                 if entry_type == 'roi':
                     roi_dict = payload
-                    if do_scale:
-                        from montaris.io.imagej_roi import scale_roi_dict
-                        roi_dict = scale_roi_dict(roi_dict, sx, sy)
-                    mask = imagej_roi_to_mask(roi_dict, tw, th)
+                    from montaris.io.imagej_roi import scale_roi_dict
+                    if do_scale and ds > 1:     # the shown pixels of the full-size ROI
+                        mask = imagej_roi_to_mask(roi_dict, tw, th, sample_stride=ds)
+                        roi_dict = scale_roi_dict(roi_dict, sx, sy, sample_origin=True)
+                    else:                       # as is, or fitted from the corner
+                        if do_scale:
+                            roi_dict = scale_roi_dict(roi_dict, sx, sy)
+                        mask = imagej_roi_to_mask(roi_dict, tw, th)
                     # Pre-compute bbox from roi_dict to avoid full-mask scan.
                     # Pad bottom/right by +1 because rasterization uses +2
                     # beyond coordinate max, so mask content can extend 1px
@@ -5213,6 +5244,23 @@ class MontarisApp(QMainWindow):
             lid = getattr(layer, 'label_id', None)
             if doc is not None and lid is not None:
                 doc.release_label_id(int(lid))
+
+    def _on_edit_recorded(self, _command):
+        """Every edit, undo and redo goes through the undo stack: keep the
+        selected ROI's pixel count in the properties panel up to date --
+        once the event loop runs, when the tool has finished its redraw
+        (some tools record the edit before refreshing the ROI's bounds)."""
+        timer = getattr(self, '_pixel_count_timer', None)
+        if timer is None:
+            timer = self._pixel_count_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._refresh_pixel_count)
+        timer.start(0)
+
+    def _refresh_pixel_count(self):
+        panel = getattr(self, 'properties_panel', None)
+        if panel is not None:
+            panel.refresh_pixel_count()
 
     def undo(self):
         # If polygon tool is mid-drawing, undo last vertex instead

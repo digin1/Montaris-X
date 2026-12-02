@@ -371,6 +371,7 @@ class ImageCanvas(QGraphicsView):
                     merged = CompoundUndoCommand([prev, flatten_cmd])
                     stack._stack[stack._index] = merged
                     stack._total_bytes += _cmd_byte_size(merged)
+                    stack._changed(merged)      # clipping changed the pixels
                 else:
                     stack.push(flatten_cmd)
             self.refresh_overlays()

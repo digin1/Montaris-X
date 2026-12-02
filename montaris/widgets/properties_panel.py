@@ -79,6 +79,23 @@ class PropertiesPanel(QWidget):
             px.fill(QColor(*c))
             btn.setIcon(QIcon(px))
 
+    def _show_pixel_count(self, layer):
+        bbox = layer.get_bbox()
+        if bbox is None:
+            px = 0
+        else:
+            y1, y2, x1, x2 = bbox
+            px = int(np.count_nonzero(layer.get_mask_crop((y1, y2, x1, x2))))
+        self.pixel_count_label.setText(f"{px:,}")
+
+    def refresh_pixel_count(self):
+        """Recount the shown 2D ROI's pixels after an edit (3D ROIs keep
+        their voxel count until reselected: a recount scans the volume)."""
+        layer = self._layer
+        if (layer is not None and getattr(layer, 'is_roi', False)
+                and not getattr(layer, 'is_volume', False)):
+            self._show_pixel_count(layer)
+
     def set_layer(self, layer):
         self._layer = layer
         if layer is None:
@@ -105,13 +122,7 @@ class PropertiesPanel(QWidget):
                 self.pixel_count_label.setText(f"{layer.voxel_count():,}")
             else:
                 self.pixel_count_row_label.setText("Pixels:")
-                bbox = layer.get_bbox()
-                if bbox is None:
-                    px = 0
-                else:
-                    y1, y2, x1, x2 = bbox
-                    px = int(np.count_nonzero(layer.get_mask_crop((y1, y2, x1, x2))))
-                self.pixel_count_label.setText(f"{px:,}")
+                self._show_pixel_count(layer)
         else:
             self.fill_mode_combo.setEnabled(False)
             self.pixel_count_row_label.setText("Pixels:")

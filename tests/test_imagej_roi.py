@@ -5,7 +5,7 @@ from montaris.io.imagej_roi import (
     read_imagej_roi, write_imagej_roi,
     mask_to_imagej_roi, imagej_roi_to_mask,
     write_imagej_roi_bytes, scale_roi_dict,
-    ROI_RECT, ROI_FREEHAND,
+    ROI_RECT, ROI_FREEHAND, ROI_TRACED,
 )
 
 
@@ -59,10 +59,12 @@ class TestMaskConversion:
         mask[20:60, 30:70] = 255
         roi_dict = mask_to_imagej_roi(mask, "test_roi")
         assert roi_dict is not None
-        assert roi_dict['type'] == ROI_FREEHAND
+        assert roi_dict['type'] == ROI_TRACED          # an outline along pixel edges
         assert roi_dict['name'] == "test_roi"
         assert roi_dict['top'] == 20
         assert roi_dict['left'] == 30
+        back = imagej_roi_to_mask(read_imagej_roi(write_imagej_roi_bytes(roi_dict)), 100, 100)
+        np.testing.assert_array_equal(back, mask)     # the same pixels, no more, no fewer
 
     def test_empty_mask(self):
         mask = np.zeros((100, 100), dtype=np.uint8)
@@ -416,10 +418,12 @@ class TestExportReimportZipRoundtrip:
         upscale each mask → mask_to_imagej_roi → write_imagej_roi_bytes → ZIP.
         """
         zip_path = tmp_path / "export_roundtrip.zip"
+        self.exported = {}
         with zipfile.ZipFile(str(zip_path), 'w', zipfile.ZIP_DEFLATED) as zf:
             for mask, name in zip(masks, names):
                 # Upscale (what _get_export_mask does)
                 upscaled = np.repeat(np.repeat(mask, ds, axis=0), ds, axis=1)
+                self.exported[name.replace("/", "_").replace("\\", "_")] = upscaled > 0
                 # Get bbox for upscaled mask
                 ys, xs = np.where(upscaled > 0)
                 if len(ys) == 0:
@@ -444,18 +448,20 @@ class TestExportReimportZipRoundtrip:
                     masks[base] = mask
         return masks
 
-    def _assert_boundary_close(self, got, expected, label=""):
-        """Assert masks match except for ≤1px boundary ring from contour tracing.
+    def _assert_exported_exactly(self, reimported):
+        """Each ROI comes back as exactly the mask that was exported."""
+        for name, exported in self.exported.items():
+            np.testing.assert_array_equal(reimported[name] > 0, exported, err_msg=name)
 
-        mask_to_imagej_roi uses find_contours at 0.5 level which traces outside
-        the filled region. On re-rasterization, the polygon fill gains ~1 pixel
-        ring at the boundary. This is inherent to the ImageJ ROI format.
+    def _assert_boundary_close(self, got, expected, label=""):
+        """Assert a mask that went through a downsampled export matches the
+        original except near its boundary (downsampling drops detail there;
+        the export itself is exact, see _assert_exported_exactly).
 
         We verify:
         - Interior (eroded by 2px) is pixel-perfect
         - Exterior (dilated by 2px out) is pixel-perfect
         - Total diff ≤ perimeter of the shape
-        - The reimported mask is a superset (gains only, no losses)
         """
         from scipy.ndimage import binary_erosion, binary_dilation
 
@@ -469,10 +475,6 @@ class TestExportReimportZipRoundtrip:
         # Exterior: dilate expected by 2px — outside must be zero in got
         exterior = ~binary_dilation(expected > 0, structure=struct, iterations=2)
         assert got[exterior].sum() == 0, f"{label}: exterior pixels gained after roundtrip"
-
-        # Only gains, no losses (contour tracing expands, never shrinks)
-        lost = np.count_nonzero((got == 0) & (expected > 0))
-        assert lost == 0, f"{label}: {lost} pixels lost (expected 0)"
 
         # Total diff ≤ 2x perimeter (generous bound for contour + rasterization jitter)
         diff_count = np.count_nonzero(got != expected)
@@ -500,6 +502,7 @@ class TestExportReimportZipRoundtrip:
         assert "rect_roi" in reimported
 
         self._assert_boundary_close(reimported["rect_roi"], orig_mask, "rect")
+        self._assert_exported_exactly(reimported)
 
     def test_freehand_zip_roundtrip(self, tmp_path):
         """Freehand circle: export at 2x → reimport → interior/exterior correct."""
@@ -516,9 +519,10 @@ class TestExportReimportZipRoundtrip:
         reimported = self._import_zip(zip_path, orig_w, orig_h)
 
         self._assert_boundary_close(reimported["circle_roi"], orig_mask, "circle")
+        self._assert_exported_exactly(reimported)
 
-        # Total area within 10% — two contour roundtrips (ds mask→roi, reimport roi→mask)
-        # each add ~1px boundary ring, so circle area grows by ~2*perimeter
+        # Total area within 10% of the original (the export is exact; the
+        # difference is what downsampling the circle lost or gained)
         orig_count = np.count_nonzero(orig_mask)
         got_count = np.count_nonzero(reimported["circle_roi"])
         assert abs(got_count - orig_count) / orig_count < 0.10, (
@@ -545,6 +549,7 @@ class TestExportReimportZipRoundtrip:
 
         self._assert_boundary_close(reimported["roi_a"], mask_a, "roi_a")
         self._assert_boundary_close(reimported["roi_b"], mask_b, "roi_b")
+        self._assert_exported_exactly(reimported)
 
     def test_full_pipeline_zip_roundtrip(self, tmp_path):
         """Full user workflow: original ROI → import (scale 1/ds) → export (upscale)
@@ -570,3 +575,4 @@ class TestExportReimportZipRoundtrip:
         got = reimported["test_roi"]
 
         self._assert_boundary_close(got, orig_mask, "full_pipeline")
+        self._assert_exported_exactly(reimported)

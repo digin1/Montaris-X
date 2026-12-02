@@ -389,6 +389,13 @@ class UndoStack:
         self._max_size = max_size
         self._memory_budget = memory_budget
         self._total_bytes = 0
+        # Called with the command after every push, undo and redo (and with
+        # None after clear), e.g. to refresh counts shown in the UI.
+        self.on_change = None
+
+    def _changed(self, command):
+        if self.on_change is not None:
+            self.on_change(command)
 
     def push(self, command):
         # Discard redo tail
@@ -426,12 +433,14 @@ class UndoStack:
             evicted = self._stack.pop(0)
             self._total_bytes -= _cmd_byte_size(evicted)
             self._index -= 1
+        self._changed(command)
 
     def undo(self):
         if self._index >= 0:
             cmd = self._stack[self._index]
             cmd.undo()
             self._index -= 1
+            self._changed(cmd)
             return cmd
         return None
 
@@ -440,6 +449,7 @@ class UndoStack:
             self._index += 1
             cmd = self._stack[self._index]
             cmd.redo()
+            self._changed(cmd)
             return cmd
         return None
 
@@ -447,6 +457,7 @@ class UndoStack:
         self._stack.clear()
         self._index = -1
         self._total_bytes = 0
+        self._changed(None)
 
     def purge_for_doc(self, doc):
         """Drop commands that would replay patches into ``doc.labels_3d``.
